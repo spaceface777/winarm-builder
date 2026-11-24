@@ -1,0 +1,228 @@
+# WinARM image factory — v0.1.0 (integration draft)
+
+Build host: Apple Silicon macOS. Guest: Windows 11 IoT Enterprise LTSC 2024 ARM64. This is an experimental implementation for a disposable test-VM environment, **not a tested or fully stripped release**. No Windows binaries or proprietary inputs are bundled. Read each gate before proceeding. Never attach a physical disk to this builder. No `clean` is scripted. This repository assumes QEMU/HVF with NVMe storage; adapt only after we have evidence from your machine.
+
+## 0. Install tools and run preflight
+
+```sh
+brew install python qemu wimlib mtools
+brew tap nohajc/anylinuxfs
+brew trust nohajc/anylinuxfs
+brew install anylinuxfs
+cp config/local.example.json config/local.json
+# edit config/local.json: ISO path, downloaded MSUs directory, correct WIM indexes
+python3 builder.py preflight
+python3 builder.py report
+```
+
+**First iteration: stop here and send `runtime/diagnostics.zip`.** The preflight reads ISO metadata; it does not create a disk or service Windows. Check `install_index` is IoT Enterprise LTSC ARM64, not Enterprise LTSC or another edition. Confirm `boot_index` is the actual bootable Setup image (usually 2). `preflight` is diagnostic and logs individual failures rather than proving readiness. QEMU firmware override is configurable. If you have an alternative VM backend, keep the stage scripts and replace the host launcher later.
+
+Required before `prepare`/`service`: extract native ARM64 Windows wimlib 1.14.5 or newer from https://wimlib.net/ (experimental ARM64 build; keep DLLs alongside EXE); set `wimlib_arm64_dir`. Obtain Windows 11 24H2 ARM64 Languages and Optional Features media from your legitimate Microsoft download source; mount it and set `fod_dir` to its repository root. Do not substitute AMD64 CABs or Windows Server FoD. We copy matching OpenSSH ARM64 CABs; if source resolution fails, supply the full matching FoD repository on WORK. Set `ssh_public_key` to an existing **public** key path if desired. Optional signed ARM64 NetKVM driver directory (and only required VM-specific drivers) goes in `drivers_dir`. Original Setup PE may not have all DISM operations or drivers; we will test and can switch to current ARM64 ADK PE if needed.
+
+## 1. Initialize WORK once
+
+```sh
+python3 builder.py init-work
+```
+
+This creates a 256G **logical sparse** raw disk at `runtime/work.raw`, starts an ARM64 QEMU guest with only the blank WORK disk and read-only original ISO. It does not auto-partition. In Windows Setup use Shift+F10 (on some Mac keyboards Fn+Shift+F10). If firmware prompts to boot CD, select it. Do not click Install. In the console:
+
+```cmd
+diskpart
+list disk
+```
+
+Verify the only writable disk is the newly created 256 GiB NVMe (serial WINARMWORK; use `detail disk`). Select that verified disk number, NOT a guessed value. The following is interactive DiskPart input; replace N with verified number:
+
+```text
+select disk N
+detail disk
+convert gpt
+create partition primary
+format quick fs=ntfs label=WORK
+assign letter=D
+exit
+```
+
+If D: is occupied choose a free letter and adjust the next command. Do not use `clean` or format an existing volume. Write the marker, shut down cleanly:
+
+```cmd
+echo WINARM-WORK-V1>D:\WINARM-WORK.ID
+wpeutil shutdown
+```
+
+If the guest didn't boot, `init-work` will not overwrite the existing disk: use `python3 builder.py boot-pe` after diagnosing. Initial boot is deliberately interactive. The original ISO is never modified.
+
+## 2. Stage files, test the builder
+
+```sh
+python3 builder.py prepare
+python3 builder.py run probe
+python3 builder.py report
+```
+
+`prepare` uses `anylinuxfs` (`ntfs3` by default, configurable), verifies the identity marker and copies input files with SHA-256 readback checks (MSUs with 40-hex filename suffix also SHA-1 checked). It exports one selected original WIM index, uncompressed, to WORK. If your original ISO contains ESD instead, stop and send output. Stale package cohorts are refused; archive them on WORK between monthly builds. No macOS edits to extracted Windows trees: NFS is used only for ordinary files and WIM archives. The host lock and mount lease cover this runner; they cannot protect against manually launched unrelated QEMU/anylinuxfs processes. Do not mount a disk concurrently with any VM.
+
+When original Setup PE starts, Shift+F10, find WORK and run job (one line at interactive `cmd`, single `%`):
+
+```cmd
+for %D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %D:\WINARM-WORK.ID call %D:\guest\run.cmd
+```
+
+After SUCCESS or FAILED run `wpeutil shutdown`. Do not force power off except when necessary. Host automatically collects the job logs after QEMU exits. A queued job is one-shot; after a failure use a new `run` command, never reexecute the old request. The runner preserves old offline trees by renaming, never auto-erases them. They can occupy a lot of physical storage; after reviewing logs, delete obsolete trees **in WinPE** (e.g. `rd /s /q D:\offline-old-<verified-id>`), not via NFS. No power-off while DISM is still executing.
+
+Optional after original PE probe succeeds:
+
+```sh
+python3 builder.py make-pe
+# set use_custom_pe=true in config/local.json, then run probe again
+```
+
+This creates a small FAT32 boot-only raw USB image with patched boot.wim and the original EFI/BCD/boot.sdi files. It doesn't rebuild an install ISO. UEFI superfloppy boot, WIM boot index, case-sensitive paths and mtools limits are not yet verified. Switch `use_custom_pe` back to false to fall back to original ISO. Patched WinPE automatically finds WORK and starts the queued script, but pauses for disk gates and shutdown. It deliberately does not blindly power off on errors.
+
+## 3. Service the master candidate
+
+```sh
+python3 builder.py run service
+python3 builder.py plan
+python3 builder.py report
+```
+
+Initial source = `inputs/original.wim`. Applies to `WORK:\offline`, installs SSH FoD if not already installed, applies initial prerequisite KB5060842 using its own checkpoint folder and then KB5132061 using its own checkpoint folder, finally installs configured .NET MSU. The two cohorts both contain KB5043080; disk use is not the target optimization here. Microsoft explicitly documents KB5060842 as a minimum prerequisite and KB5043080 as the checkpoint for KB5132061. Keep unrelated MSUs out of the cohort. The scripts use `/Add-Package` targeting the newest file in each cohort rather than relying on unspecified directory ordering. `KB5132061` targets OS build 26100.9974 (Nov 10, 2026); the update's servicing stack requirement needs checking in the actual package inventory. Package installation may be pending. Older PE may reject the newer SSU or fail to resolve checkpoint updates; return DISM/CBS logs rather than bypassing errors.
+
+Capture XPRESS using DISM into a partial WIM; verify using native wimlib; rename only after successful capture/verification. This is `artifacts/vanilla-candidate.wim`, **not yet the verified master**. Inspect `after-Packages.txt`, `after-Capabilities.txt`, registry version, `pending.txt`, `reboot-required.txt`, `after-reboot-registry.txt`, and DISM/CBS logs. `plan` only highlights candidate package names, never auto-selects packages for removal. It is critical that we see the actual package inventory before targeting Defender, Edge or WU CBS payloads. Check the captured WIM metadata too.
+
+## 4. Online verification and finalization gate
+
+Offline package inventory cannot prove all applicable updates are installed. Preserve a vanilla candidate and boot a disposable reference raw disk:
+
+```sh
+python3 builder.py run reference
+```
+
+The runner pauses in a nested cmd shell. Use DiskPart to identify the **blank** 32 GiB target NVMe (WINARMTARGET), not the 256 GiB WORK or read-only PE media. Inspect `list disk`, `select disk N`, `detail disk`, `list partition` before using these commands:
+
+```text
+convert gpt
+create partition efi size=200
+format quick fs=fat32 label=WINARM_EFI
+assign letter=S
+create partition msr size=16
+create partition primary
+format quick fs=ntfs label=WINARM_TARGET
+assign letter=W
+exit
+```
+
+Exit nested cmd with `exit`, type APPLY when the worker prompts. It checks labels, marker, blank Windows/EFI paths; it does **not** cryptographically identify a disk, so the manual gate is essential. The reference uses normal DISM apply (not LZX) so online servicing remains practical. It gets the validation script and optional drivers. Shut down PE when prompted. Boot reference (WORK is NOT attached):
+
+```sh
+python3 builder.py boot-target --reference --network
+```
+
+Network uses virtio-net-pci and QEMU user networking with host port bound to 127.0.0.1; signed ARM64 NetKVM may be required. If Windows doesn't start, return boot details. Enter audit mode at OOBE via Ctrl+Shift+F3 when available, or use normal OOBE and a temporary local administrator. Audit is preferable if recapture will be necessary. Run elevated PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Setup\Scripts\winarm-validate.ps1 -ScanUpdates
+```
+
+Inspect `C:\ProgramData\WinArm\validation\report.json`. Install applicable desired updates on the intact reference, reboot and repeat scan until successful and no applicable updates remain (including any optional updates you actually require). WUA default service scan does not cover all product channels: check Defender engine/platform/signatures, Edge and WebView2, other application updates, firmware/driver updates and WinRE separately. If maintaining an updated WinRE, get current Safe OS DU and service the nested winre.wim with Microsoft guidance before promotion. Dynamic Setup updates are unnecessary since we bypass Setup; no claim that the canonical master is a bit-identical MS image. Initial v0.1 does not automate downloading/applying the independent updates. **Don't promote until evidence is reviewed.**
+
+If offline candidate had no pending operations and online reference did not require extra changes, the candidate itself can be promoted after review (including independent product versions, which may change automatically while connected). If reference did require changes, recapture is necessary. In the reference VM, after review and final validation, run:
+
+```cmd
+%WINDIR%\System32\Sysprep\Sysprep.exe /generalize /oobe /shutdown
+```
+
+Only after successful shutdown and no sysprep error. `reference-report` collects online reports back to WORK by booting PE with reference attached; assign W: to the correct reference volume, then exit nested shell. If recapture is needed, archive the previous `vanilla-candidate.wim` via host mount, unmount, then run recapture (which collects report, removes builder validation artifacts, checks package pending status, and captures). Drivers or other changes made on reference may be included in that generalized master; keep a pure Microsoft ISO/original WIM separately. A reference that has been provisioned with personal accounts should not be recaptured. Sysprep behavior and generalized-image validity must be tested.
+
+```sh
+python3 builder.py run reference-report
+# if recapture needed, archive previous candidate first using mount/unmount
+python3 builder.py run recapture --approve
+python3 builder.py report
+# after reviewing all evidence and checking actual WIM bootability:
+python3 builder.py promote --approve --evidence 'reviewed online scan and component versions; pending cleared; report job ...'
+python3 builder.py backup ~/winarm-master-backup/26100.9974
+```
+
+`promote` verifies WIM integrity, preserves previous master under a unique filename and records SHA-256 + manual evidence. It does NOT make an automated all-updates guarantee. `backup` will refuse to overwrite a different master. Don't rely solely on WORK for durable backups. Master is serviceable, includes OpenSSH FoD (not strictly vanilla Microsoft), and never receives destructive pruning. OpenSSH startup/key configuration belongs only to derivative.
+
+## 5. Prune (first baseline only)
+
+Review the actual ARM64 `plan` output and send us the service logs before this. This first iteration uses conservative exact-name removal for language/printing/IoT features, deletes the recovery WIM and disables selected offline services including WU/Defender/Edge where present. The IoT removals use Microsoft's `@Package` method. **Physical Defender/Edge/WU removal and exact Store/AppX removal are not implemented until we inspect the actual image's packages**. Configuration lists allow exact reviewed identities. Unsupported package removal can fail; don't bypass failures or use broad WinSxS wildcards. Preserve all former experimental categories, including CBS, TrustedInstaller, WebView2, AppX infrastructure, media, shell, accessibility, RDP, fonts and drivers. This baseline is not the final requested unserviceable runtime. If IoT removal or ResetBase fails due to pending operations, we will need to adjust staging/finalization; do not ignore the failure.
+
+```sh
+# Only after approved candidate and inventory review:
+python3 builder.py run prune --approve
+python3 builder.py report
+```
+
+If the original offline tree exactly corresponds to the promoted candidate and has not been modified, the runner reuses it (marker consumed before modifying). Otherwise it applies master fresh. Do not manually modify WORK offline trees. Any prior pruned.wim must be archived before retry. It captures `artifacts/pruned.wim`; baseline validation still required. Config files are kept on the host and copied to WORK per job. Keep manual removal decisions in version control. If a component is not found, list absence in logs; actual CBS removal must be proven by post-inventory and payload inspection, not just service state.
+
+## 6. Deploy actual target
+
+```sh
+python3 builder.py run deploy --approve
+```
+
+Partition manually just like reference, with the same labels, using the newly created `target.raw` (not reference/WORK), then exit nested cmd and confirm APPLY. The guest applies pruned WIM via native ARM64 wimlib `--compact=lzx --check`, injects optional drivers, adds validation/provisioning scripts and public key if supplied, runs BCDBoot, verifies ARM64 UEFI fallback and logs BCD. All scratch stays on WORK; the target is not used before deployment. Driver injection after LZX adds a small number of uncompressed files; a later iteration can integrate drivers into the pruned WIM before capture to eliminate this. No recovery partition, 200 MB ESP, 16 MB MSR. Target logical capacity defaults to 32G, not physical allocation. Do not attach final raw to macOS NTFS. After clean PE shutdown, `runtime/target.raw` is the pre-OOBE deployment artifact. Target is on host APFS (not inside WORK) so it can be attached independently without concurrent access to the NTFS workspace.
+
+```sh
+python3 builder.py boot-target --network --name test-001
+```
+
+The runner creates an APFS clone at `runtime/instances/test-001.raw` and boots it, preserving `target.raw` unchanged. Run the same named command to reboot that instance. Use `--port` for a different local SSH port. The runner serializes its own operations; concurrent instance orchestration is a later extension.
+
+Finish OOBE with local admin account. Run elevated PowerShell (if public key was configured):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Setup\Scripts\winarm-configure-ssh.ps1 -PublicKeyFile C:\Windows\Setup\Scripts\winarm-ssh.pub
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Setup\Scripts\winarm-validate.ps1
+```
+
+Or provide a public-key file by other means. Do not run `-ScanUpdates` on pruned VM. SSH script enables service, key-only auth, proper administrator authorized_keys ACL and firewall; host keys generated in guest. Test from macOS while VM runs (second terminal):
+
+```sh
+ssh -p 2222 LOCAL_ADMIN@127.0.0.1
+```
+
+Check ARM64/x86/x64/ARM64EC fixtures by passing `-FixturesDir C:\fixtures` to validator (supply your own known-good test binaries `arm64.exe`, `x86.exe`, `x64.exe`, `arm64ec.exe`; no bundled binaries). Check actual toolchain, MSI, .NET, TLS, filesystem semantics, COM/WMI and disk/memory/boot timings. `validate.ps1` observations are not a full test suite; inspect results. If you need to share target validation, copy report via SSH to host (after authentication) or paste results. No automatic OOBE/sysprep of pruned guest yet; deliberate until first successful boot. Do not bake a private host key or password into clones. For v0.1 clone pre-first-boot disk after PE shutdown, before OOBE. For a later fully provisioned template, generalize on a supported image before destructive pruning, design a per-clone identity initialization, and remove/regenerate SSH host keys. Do not simply reuse an already personalized disk for simultaneous clones.
+
+```sh
+# A preboot golden disk, not an active VM disk:
+cp -c runtime/target.raw /path/to/instance-001.raw
+ls -lh runtime/target.raw
+du -h runtime/target.raw
+```
+
+## 7. Monthly refresh
+
+Update KB config and source MSUs, archive stale MSUs on WORK, `prepare`, then:
+
+```sh
+python3 builder.py run service --base vanilla-updated.wim
+```
+
+Only target LCU/checkpoints as needed (initial June prerequisite is applied only to original). Review release notes for changed prerequisites. Verify reference again, promote, backup, prune from new master, deploy. Archive old candidate/pruned/target artifacts before starting new corresponding stages; do not remove previous validated disk until replacement passes tests. No automatic fetcher or current-update catalog scraping in v0.1; release-specific cohorts remain explicit and reviewable. `python3 builder.py mount`/`unmount` for moving ordinary artifact files only. `status`, `collect`, `report` for debugging.
+
+## Logs and recovery
+
+- `runtime/state.json`: host job IDs, statuses, QEMU lease; `runtime/logs/*.qemu.log`.
+- `WORK:\jobs\<id>`: request, status, console log, DISM log, latest command stdout, package/feature/capability/AppX/driver inventory, CBS and registry version/pending evidence, online reports if collected.
+- `python3 builder.py report`: zip containing host-collected logs, not WIMs or raw files. Review local paths, device info, logs for secrets before sending. Never send private keys, password, product key or an actual user hive.
+- A stale host lock directory (`runtime/lock`) or VM lease is intentionally fail-closed. Check QEMU and anylinuxfs are genuinely stopped; never remove lock during active build. If stale after interruption, remove empty lock directory manually then `python3 builder.py recover --confirm`. NTFS may need a Windows `chkdsk` check before retry. Don't force mount a dirty filesystem.
+- Candidate/pruned captures use `.partial.wim` and only rename on success. Archive incomplete captures manually, preferably from WinPE. A failed job never promotes a master. New jobs don't resume mid-DISM transaction: fresh source or reference finalization is safer.
+- `anylinuxfs` can refuse a dirty NTFS volume. Inspect `anylinuxfs status`, `anylinuxfs log`, `mount`, and QEMU process list. Never use a force mount to work around dirty state.
+
+## References / decisions
+
+- Microsoft KB5132061: https://support.microsoft.com/en-us/servicing/os/windows-11/2026/11/kb5132061-windows-11-24h2-25h2-26h2-security-update
+- Checkpoint cumulative updates: https://learn.microsoft.com/windows/deployment/update/catalog-checkpoint-cumulative-updates
+- DISM operating system package options: https://learn.microsoft.com/windows-hardware/manufacture/desktop/dism-operating-system-package-servicing-command-line-options
+- FoD: https://learn.microsoft.com/windows-hardware/manufacture/desktop/features-on-demand-v2--capabilities
+- IoT supported removals: https://learn.microsoft.com/windows/iot/iot-enterprise/optimize/removable-packages
+- wimlib: https://wimlib.net/man1/wimapply.html ; https://wimlib.net/
+- anylinuxfs: https://github.com/nohajc/anylinuxfs
+
+Host Python syntax and pure helper tests were run in Linux; no Mac/WinPE/Windows runtime was available. No WIM or Windows image has been built or verified. Important uncertainties: original PE DISM compatibility, QEMU boot/firmware + drivers, native ARM64 wimlib and LZX, exact CBS identities/IoT features, pending cleanup, independent update completeness, generalized capture and first boot. These are the purpose of staged diagnostics, not assumptions of success.

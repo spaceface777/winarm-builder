@@ -1,0 +1,31 @@
+{
+  "iso": "~/Downloads/en-us_windows_11_iot_enterprise_ltsc_2024_arm64_dvd_ec517836.iso",
+  "updates_dir": "~/Downloads",
+  "wimlib_arm64_dir": "~/Downloads/wimlib-arm64",
+  "fod_dir": "",
+  "drivers_dir": "",
+  "firmware": "",
+  "install_index": 1,
+  "boot_index": 2,
+  "work_size": "256G",
+  "target_size": "32G",
+  "cpus": 4,
+  "ram_mb": 6144,
+  "ssh_port": 2222,
+  "target_kb": "kb5132061",
+  "os_kbs": [
+    "kb5043080",
+    "kb5132061"
+  ],
+  "dotnet_kbs": [
+    "kb5127690"
+  ],
+  "ssh_public_key": "",
+  "use_custom_pe": false,
+  "prereq_kbs": [
+    "kb5043080",
+    "kb5060842"
+  ],
+  "prereq_target_kb": "kb5060842",
+  "ntfs_driver": "ntfs3"
+}

@@ -1,0 +1,4 @@
+# Deliberately empty until we receive the actual ARM64 CBS inventory.
+# Add FULL Package Identity values (one per line), not wildcard patterns.
+# Defender, Edge and Windows Update payload removal require a reviewed plan.
+# Never remove servicing stack, WOF, WOW64, Prism, ARM64EC, shared components.

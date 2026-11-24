@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Host orchestrator. Requires Python 3.10+, Apple Silicon macOS. No pip deps."""
+import argparse, contextlib, datetime as dt, hashlib, json, os, pathlib as p, plistlib, re, shlex, shutil, subprocess as sp, sys, uuid, zipfile
+ROOT=p.Path(__file__).resolve().parent
+R=ROOT/'runtime'; LOG=R/'logs'; M=p.Path('/Volumes/WINARM_WORK'); WORK=R/'work.raw'
+CFG=ROOT/'config'/'local.json'; STATE=R/'state.json'; LOCK=R/'lock'
+STAGES=('probe','service','prune','deploy','reference','reference-report','recapture')
+
+def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
+def fail(s): raise RuntimeError(s)
+def atomic(path,obj):
+    tmp=path.with_suffix('.tmp'); tmp.write_text(json.dumps(obj,indent=2)+'\n'); os.replace(tmp,path)
+def cfg():
+    if not CFG.exists(): fail('Copy config/local.example.json to config/local.json and edit it.')
+    c=json.loads(CFG.read_text()); return c
+def state(): return json.loads(STATE.read_text()) if STATE.exists() else {'jobs':[], 'mount_owned':False}
+def save(s): atomic(STATE,s)
+def path(s): return p.Path(s).expanduser().resolve()
+def run(args,check=True,log=None):
+    args=list(map(str,args)); print('+',shlex.join(args),flush=True)
+    if log:
+        with open(log,'ab') as f:
+            f.write(('\n+ '+shlex.join(args)+'\n').encode()); f.flush()
+            proc=sp.Popen(args,stdout=sp.PIPE,stderr=sp.STDOUT)
+            for chunk in iter(proc.stdout.readline,b''):
+                f.write(chunk); f.flush(); sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()
+            rc=proc.wait()
+    else: rc=sp.call(args)
+    if check and rc: fail(f'Exit {rc}: {args[0]}')
+    return rc
+def out(args): return sp.check_output(list(map(str,args)),stderr=sp.STDOUT).decode(errors='replace')
+def digest(f,algo='sha256'):
+    h=hashlib.new(algo)
+    with open(f,'rb') as s:
+        for b in iter(lambda:s.read(8*1024*1024),b''): h.update(b)
+    return h.hexdigest()
+def mounted():
+    return any(f' on {M} (' in line for line in out(['mount']).splitlines())
+def attach():
+    if mounted(): fail(f'{M} already mounted; unmount first (no concurrent access).')
+    if state().get('vm_active'): fail('A VM lease is active; inspect process and use recover only after it exits.')
+    if not WORK.is_file(): fail('Run init-work first.')
+    run(['sudo','anylinuxfs','mount','-t',cfg().get('ntfs_driver','ntfs3'),str(WORK)+'@s1',M]);
+    if not mounted(): fail('Mount did not appear at expected path.')
+    s=state(); s['mount_owned']=True; save(s)
+    if not (M/'WINARM-WORK.ID').is_file(): fail('Missing WORK identity marker; refusing workspace writes. Unmount manually.')
+    if (M/'WINARM-WORK.ID').read_text().strip()!='WINARM-WORK-V1': fail('Wrong WORK identity marker.')
+def detach():
+    if not mounted(): return
+    run(['sync']); run(['sudo','anylinuxfs','unmount',M]);
+    if mounted(): fail('WORK still mounted; refusing VM boot.')
+    s=state(); s['mount_owned']=False; save(s)
+@contextlib.contextmanager
+def workspace():
+    attach()
+    try: yield M
+    finally: detach()
+@contextlib.contextmanager
+def iso_mount(iso):
+    raw=sp.check_output(['hdiutil','attach','-readonly','-nobrowse','-plist',str(iso)])
+    ents=plistlib.loads(raw)['system-entities']; vols=[e for e in ents if 'mount-point' in e]; dev=next((e['dev-entry'] for e in ents if 'dev-entry' in e),None)
+    try:
+        if not vols: fail('No mounted ISO volume')
+        yield p.Path(vols[-1]['mount-point'])
+    finally:
+        if dev: run(['hdiutil','detach',dev])
+def firmware(c):
+    if c.get('firmware'): f=path(c['firmware'])
+    else: f=p.Path(out(['brew','--prefix']).strip())/'share/qemu/edk2-aarch64-code.fd'
+    if not f.is_file(): fail(f'Firmware not found: {f}; configure firmware path.')
+    return f
+def iso(c):
+    f=path(c['iso']);
+    if not f.is_file(): fail(f'ISO not found: {f}')
+    return f
+def check_no_mount():
+    if mounted(): fail('WORK mounted; unmount before starting QEMU.')
+    if state().get('vm_active'): fail('Existing VM lease; recover only after verifying no VM is running.')
+    if state().get('mount_owned'): fail('Unreleased WORK mount lease; check anylinuxfs status and recover.')
+    # anylinuxfs status is also logged; script cannot police external processes.
+    run(['anylinuxfs','status'],check=False)
+def vm(c,tag,with_work=True,disk=None,boot_pe=True,net=False):
+    check_no_mount(); f=firmware(c); args=['qemu-system-aarch64','-machine','virt,highmem=on','-accel','hvf','-cpu','host','-smp',str(c.get('cpus',4)),'-m',str(c.get('ram_mb',6144)),'-bios',str(f),'-display','cocoa','-device','ramfb','-device','qemu-xhci,id=xhci','-device','usb-kbd','-device','usb-tablet','-serial','stdio','-monitor','none']
+    # Explicit raw format and no physical disks. Use inbox NVMe rather than virtio storage.
+    if with_work: args+=['-drive',f'if=none,id=work,format=raw,file={WORK}','-device','nvme,drive=work,serial=WINARMWORK,bootindex=3']
+    if disk: args+=['-drive',f'if=none,id=target,format=raw,file={disk}','-device','nvme,drive=target,serial=WINARMTARGET,bootindex=2']
+    if boot_pe:
+        media=R/'pe.raw'
+        if media.is_file() and c.get('use_custom_pe',False): args+=['-drive',f'if=none,id=pe,format=raw,readonly=on,file={media}','-device','usb-storage,drive=pe,bootindex=1']
+        else: args+=['-drive',f'if=none,id=pe,media=cdrom,format=raw,readonly=on,file={iso(c)}','-device','usb-storage,drive=pe,bootindex=1']
+    if net:
+        port=int(c.get('ssh_port',2222)); args+=['-netdev',f'user,id=net,hostfwd=tcp:127.0.0.1:{port}-:22','-device','virtio-net-pci,netdev=net']
+    else: args+=['-nic','none']
+    if any(',' in str(x) for x in [WORK,disk or '',iso(c)]): fail('Comma in QEMU backing path unsupported by this version.')
+    s=state(); s['vm_active']={'tag':tag,'started':now(),'host_pid':os.getpid()}; save(s)
+    # Interrupted parent leaves lease intentionally; recover manually after process check.
+    try: rc=run(args,check=False,log=LOG/(tag+'.qemu.log'))
+    except BaseException: raise
+    else:
+        s=state(); s.pop('vm_active',None); s['last_vm_exit']=rc; save(s)
+        if rc: fail(f'QEMU exited {rc}; inspect log.')
+def preflight(_):
+    commands=[['uname','-a'],['sw_vers'],['sysctl','-n','kern.hv_support'],['df','-h',ROOT],['brew','--prefix'],['qemu-system-aarch64','--version'],['qemu-system-aarch64','-accel','help'],['qemu-img','--version'],['wimlib-imagex','--version'],['anylinuxfs','--version'],['anylinuxfs','mount','--help'],['anylinuxfs','unmount','--help'],['mformat','-V']]
+    f=LOG/'preflight.log'
+    for cmd in commands:
+        try: run(cmd,check=False,log=f)
+        except FileNotFoundError: print('Missing:',cmd[0]); f.open('a').write('Missing: '+cmd[0]+'\n')
+    if CFG.exists():
+        c=cfg(); print('ISO:',iso(c)); print('Firmware:',firmware(c));
+        with iso_mount(iso(c)) as vol:
+            for n in ('sources/install.wim','sources/boot.wim'):
+                run(['wimlib-imagex','info',vol/n],check=False,log=f)
+    print('Preflight log:',f)
+def init_work(_):
+    c=cfg(); check_no_mount()
+    if WORK.exists(): fail('work.raw already exists; use boot-pe to retry. Never overwrite it.')
+    run(['qemu-img','create','-f','raw',WORK,c.get('work_size','256G')]); print('Only WORK is attached; initialize it manually as README instructs, then wpeutil shutdown.'); vm(c,'init-work')
+def copy_verified(src,dst):
+    if not src.is_file(): fail(f'Not a file: {src}')
+    dst.parent.mkdir(parents=True,exist_ok=True)
+    sha=digest(src); match=re.search(r'_([0-9a-f]{40})\.msu$',src.name,re.I)
+    if match and digest(src,'sha1').lower()!=match.group(1).lower(): fail(f'MSU filename SHA1 mismatch: {src}')
+    if dst.exists() and digest(dst)==sha: return sha
+    tmp=dst.with_name(dst.name+'.partial'); shutil.copyfile(src,tmp)
+    if digest(tmp)!=sha: fail(f'Copy verification failed: {dst}')
+    os.replace(tmp,dst); return sha
+def prepare(_):
+    c=cfg(); source=path(c['updates_dir']); wtools=path(c['wimlib_arm64_dir']); fod=path(c['fod_dir']) if c.get('fod_dir') else None
+    with workspace() as w:
+        for n in ('inputs/os','inputs/prereq','inputs/dotnet','inputs/fod','inputs/drivers','tools/wimlib','guest','config','jobs','artifacts','scratch'): (w/n).mkdir(parents=True,exist_ok=True)
+        manifest={'created':now(),'files':{},'target_kb':c['target_kb']}
+        with iso_mount(iso(c)) as vol:
+            dest=w/'inputs/original.wim'
+            source_marker=w/'inputs/original-source.json'
+            identity={'iso':str(iso(c)),'size':iso(c).stat().st_size,'mtime_ns':iso(c).stat().st_mtime_ns,'index':c['install_index']}
+            if dest.exists() and (not source_marker.exists() or json.loads(source_marker.read_text())!=identity): fail('Existing original.wim source/index differs or is untracked; archive it before re-exporting')
+            if not dest.exists():
+                tmp=dest.with_name('original.partial.wim')
+                if tmp.exists(): fail('Partial original export exists; remove manually after checking')
+                run(['wimlib-imagex','export',vol/'sources/install.wim',str(c['install_index']),tmp,'--compress=none'])
+                run(['wimlib-imagex','verify',tmp]); tmp.rename(dest); atomic(source_marker,identity)
+            run(['wimlib-imagex','info',dest],log=LOG/'prepare.log')
+            manifest['files']['inputs/original.wim']=digest(dest)
+        for category, kbs in [('os',c['os_kbs']),('prereq',c.get('prereq_kbs',[])),('dotnet',c['dotnet_kbs'])]:
+            folder=w/'inputs'/category
+            # Exact configured cohort only; move stale packages away rather than silently adding them.
+            for f in folder.glob('*.msu'):
+                if not any(re.search(r'-'+re.escape(k)+r'-arm64',f.name,re.I) for k in kbs): fail(f'Stale package in {folder}: {f.name}; archive/remove manually before continuing.')
+            for kb in kbs:
+                matches=[f for f in source.glob('*.msu') if re.search(r'-'+re.escape(kb)+r'-arm64',f.name,re.I)]
+                if len(matches)!=1: fail(f'Expected exactly one ARM64 {kb} MSU in {source}, found {len(matches)}')
+                dst=folder/matches[0].name; manifest['files'][str(dst.relative_to(w))]=copy_verified(matches[0],dst)
+        if not (wtools/'wimlib-imagex.exe').is_file(): fail('Extract ARM64 wimlib ZIP; wimlib-imagex.exe must be directly in wimlib_arm64_dir')
+        for f in wtools.iterdir():
+            if f.is_file(): copy_verified(f,w/'tools/wimlib'/f.name)
+        if fod:
+            if not fod.is_dir(): fail('fod_dir must be mounted/extracted ARM64 24H2 FoD repository directory')
+            # OpenSSH is a non-satellite FoD. Copy exact CAB and any matching SSH packages; don't copy arbitrary whole ISO.
+            files=[f for f in fod.rglob('*.cab') if 'openssh' in f.name.lower() and 'arm64' in f.name.lower()]
+            if not files: fail('No ARM64 OpenSSH CABs found in fod_dir')
+            for f in files: manifest['files']['inputs/fod/'+f.name]=copy_verified(f,w/'inputs/fod'/f.name)
+        if c.get('drivers_dir'):
+            d=path(c['drivers_dir']);
+            if not d.is_dir(): fail('drivers_dir missing')
+            shutil.copytree(d,w/'inputs/drivers',dirs_exist_ok=True)
+        if c.get('ssh_public_key'):
+            key=path(c['ssh_public_key']); text=key.read_text().strip()
+            if not re.fullmatch(r'(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/=]+(?: [^\r\n]*)?',text): fail('ssh_public_key must be one OpenSSH PUBLIC key')
+            copy_verified(key,w/'config'/'ssh-public-key.pub')
+        for f in (ROOT/'guest').iterdir():
+            if f.is_file(): copy_verified(f,w/'guest'/f.name)
+        for f in (ROOT/'config').glob('*.txt'): copy_verified(f,w/'config'/f.name)
+        atomic(w/'inputs/manifest.json',manifest)
+    print('Prepared WORK; run probe next.')
+def make_pe(_):
+    c=cfg(); dest=R/'pe.raw'; tmp=R/'pe-building.raw'; bw=R/'boot-builder.wim'; bootindex=str(c.get('boot_index',2))
+    if dest.exists() or tmp.exists() or bw.exists(): fail('Existing PE media/temp files; rename or remove manually before rebuilding.')
+    with iso_mount(iso(c)) as vol:
+        shutil.copyfile(vol/'sources/boot.wim',bw)
+        cmds='\n'.join([f'add "{ROOT}/guest/bootstrap.cmd" /Windows/System32/winarm-bootstrap.cmd',f'add "{ROOT}/guest/winpeshl.ini" /Windows/System32/winpeshl.ini'])+'\n'
+        sp.run(['wimlib-imagex','update',str(bw),bootindex],input=cmds.encode(),check=True)
+        run(['wimlib-imagex','info',bw,bootindex,'--boot'])
+        run(['qemu-img','create','-f','raw',tmp,'2G']); run(['mformat','-i',tmp,'-F','-v','WINARMPE','::'])
+        for n in ('efi','boot'):
+            run(['mcopy','-s','-i',tmp,vol/n,'::/'])
+        run(['mmd','-i',tmp,'::/sources']); run(['mcopy','-i',tmp,bw,'::/sources/boot.wim'])
+        for n in ('bootmgr.efi','bootmgr'):
+            if (vol/n).is_file(): run(['mcopy','-i',tmp,vol/n,'::/'])
+    tmp.rename(dest); bw.unlink(); print('Experimental PE boot media created. Original ISO is the fallback.')
+def stage(a):
+    c=cfg(); s=state(); tag=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+a.stage+'-'+uuid.uuid4().hex[:6]
+    if a.stage in ('prune','deploy') and not a.approve: fail('Explicit --approve required after reviewing previous inventory and pending servicing.')
+    if a.stage=='service' and a.base not in ('original.wim','vanilla-updated.wim'): fail('Invalid base')
+    disk=None
+    if a.stage in ('deploy','reference'):
+        disk=R/('target.raw' if a.stage=='deploy' else 'reference.raw')
+        if disk.exists(): fail(f'{disk} exists; move it aside before creating a new blank disk.')
+        run(['qemu-img','create','-f','raw',disk,c.get('target_size','32G')])
+    if a.stage in ('recapture','reference-report'):
+        disk=R/'reference.raw'
+        if not disk.is_file() or (a.stage=='recapture' and not a.approve): fail('Requires reference.raw; recapture requires --approve after sysprep/shutdown.')
+    with workspace() as w:
+        j=w/'jobs'/tag; j.mkdir()
+        if a.stage=='service' and not (w/'inputs'/a.base).exists() and a.base=='original.wim': fail('Run prepare')
+        if a.stage=='service' and a.base=='vanilla-updated.wim' and not (w/'artifacts'/a.base).exists(): fail('No promoted master')
+        required={'prune':'vanilla-updated.wim','deploy':'pruned.wim','reference':'vanilla-candidate.wim'}.get(a.stage)
+        if required and not (w/'artifacts'/required).is_file(): fail('Missing '+required)
+        # job IDs and stage tokens are generated, not shell input.
+        latest=[f.name for f in (w/'inputs/os').glob('*.msu') if re.search('-'+re.escape(c['target_kb'])+'-arm64',f.name,re.I)]
+        if a.stage=='service' and len(latest)!=1: fail('Target LCU missing or ambiguous')
+        if any(not re.fullmatch(r'[A-Za-z0-9_.-]+',x) for x in latest): fail('Unsafe MSU name')
+        prereq=[f.name for f in (w/'inputs/prereq').glob('*.msu') if c.get('prereq_target_kb') and re.search('-'+re.escape(c['prereq_target_kb'])+'-arm64',f.name,re.I)]
+        if a.stage=='service' and a.base=='original.wim' and c.get('prereq_target_kb') and len(prereq)!=1: fail('Prerequisite target MSU missing or ambiguous')
+        if any(not re.fullmatch(r'[A-Za-z0-9_.-]+',x) for x in prereq): fail('Unsafe prerequisite filename')
+        request=f'@set "JOBID={tag}"\n@set "STAGE={a.stage}"\n@set "BASE={a.base}"\n@set "LCU={latest[0] if latest else ""}"\n@set "PREREQ={prereq[0] if prereq else ""}"\n'
+        (w/'request.cmd').write_bytes(request.replace('\n','\r\n').encode('ascii'))
+        atomic(j/'request.json',{'job':tag,'stage':a.stage,'base':a.base,'created':now()})
+        for f in (ROOT/'guest').iterdir():
+            if f.is_file(): copy_verified(f,w/'guest'/f.name)
+        for f in (ROOT/'config').glob('*.txt'): copy_verified(f,w/'config'/f.name)
+    s=state(); s['jobs'].append({'id':tag,'stage':a.stage,'status':'queued'}); save(s)
+    print('If original ISO boots to Setup, press Shift+F10 (Fn+Shift+F10 on Mac), then locate WORK and run guest\\run.cmd. For disk stages follow README manual partition steps first.')
+    vm(c,tag,disk=disk)
+    collect(argparse.Namespace(job=tag))
+def collect(a):
+    s=state(); jobs=[j for j in s['jobs'] if not a.job or j['id']==a.job];
+    if not jobs: fail('No matching jobs')
+    with workspace() as w:
+        for j in jobs:
+            src=w/'jobs'/j['id']; dst=LOG/j['id'];
+            if src.exists(): shutil.copytree(src,dst,dirs_exist_ok=True)
+            status=dst/'status.txt'; j['status']=status.read_text(errors='replace').strip() if status.exists() else 'no-result'; print(j['id'],j['status'])
+    save(s)
+def promote(a):
+    if not a.approve: fail('Requires --approve after reviewing online scan, pending state and health. This is a manual assertion, not automated certification.')
+    with workspace() as w:
+        art=w/'artifacts'; src=art/'vanilla-candidate.wim'; dst=art/'vanilla-updated.wim'
+        if not src.exists(): fail('No candidate')
+        # Verify WIM integrity; online evidence remains a human-reviewed assertion.
+        run(['wimlib-imagex','verify',src]); sha=digest(src)
+        if dst.exists(): dst.rename(art/('vanilla-'+uuid.uuid4().hex[:8]+'.wim'))
+        src.rename(dst); atomic(art/'master.json',{'sha256':sha,'approved_at':now(),'evidence':a.evidence})
+        marker=w/'offline-source.txt'
+        if marker.exists() and marker.read_text().strip()=='candidate': marker.write_text('master\n')
+    print('Master promoted; preserve an independent copy of this WIM.')
+def backup(a):
+    dest=path(a.directory); dest.mkdir(parents=True,exist_ok=True)
+    with workspace() as w:
+        for n in ('vanilla-updated.wim','master.json'):
+            src=w/'artifacts'/n
+            if not src.is_file(): fail('No promoted master: '+n)
+            target=dest/n
+            if target.exists() and digest(target)!=digest(src): fail(f'Backup would overwrite a different version: {target}')
+            copy_verified(src,target)
+    print('Master backup:',dest)
+
+def plan(a):
+    # Suggest candidates, never convert substring matches into deletion commands.
+    folders=[d for d in LOG.iterdir() if d.is_dir() and (d/'after-Packages.txt').exists()]
+    if not folders: fail('Collect service inventory first')
+    d=LOG/a.job if a.job else sorted(folders)[-1]
+    pattern=re.compile(r'defender|antimalware|edge|windowsupdate|updateclient|usoclient|updateorchestr|printing|speech|handwriting|biometric|search|xbox|retaildemo|mixedreality|telemetry',re.I)
+    print('CANDIDATES ONLY: do not copy these blindly into remove-packages.txt. Source:',d)
+    for name in ('after-Packages.txt','after-Capabilities.txt','after-Features.txt','after-appx.txt'):
+        f=d/name
+        if f.exists():
+            print('\n--- '+name+' ---')
+            for line in f.read_text(errors='replace').splitlines():
+                if pattern.search(line): print(line)
+
+def boot_target(a):
+    c=cfg()
+    if a.port is not None:
+        if not 1024 <= a.port <= 65535: fail('Invalid SSH forwarded port')
+        c['ssh_port']=a.port
+    disk=R/('reference.raw' if a.reference else 'target.raw')
+    if not disk.exists(): fail('Disk missing')
+    if not a.reference:
+        name=a.name or ('test-'+uuid.uuid4().hex[:8])
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',name): fail('Invalid instance name')
+        d=R/'instances'; d.mkdir(exist_ok=True); clone=d/(name+'.raw')
+        if clone.exists():
+            if not a.name: fail('Instance name collision')
+            print('Rebooting existing instance:',clone)
+        else:
+            # APFS clone; no fallback to an intentional full copy from this runner.
+            run(['cp','-c',disk,clone]); print('Created instance:',clone)
+        disk=clone
+    vm(c,'boot-'+disk.stem+'-'+uuid.uuid4().hex[:6],with_work=False,disk=disk,boot_pe=False,net=a.network)
+def report(_):
+    f=R/'diagnostics.zip';
+    with zipfile.ZipFile(f,'w',zipfile.ZIP_DEFLATED) as z:
+        for x in LOG.rglob('*'):
+            if x.is_file(): z.write(x,x.relative_to(R))
+        if STATE.exists(): z.write(STATE,'state.json')
+    print(f'Review for local paths, identifiers or sensitive contents before sharing: {f}')
+def recover(a):
+    if not a.confirm: fail('Confirm all VM and mount processes are stopped via --confirm. Never use while active.')
+    if mounted(): fail('WORK still mounted')
+    s=state(); s.pop('vm_active',None); s['mount_owned']=False; save(s); print('Cleared lease. Check NTFS clean state before next mount.')
+def main():
+    ap=argparse.ArgumentParser(); sub=ap.add_subparsers(dest='cmd',required=True)
+    for name,fn in [('preflight',preflight),('init-work',init_work),('prepare',prepare),('make-pe',make_pe),('report',report),('status',lambda a: print(json.dumps(state(),indent=2))),('boot-pe',lambda a:vm(cfg(),'manual-pe-'+uuid.uuid4().hex[:6])),('mount',lambda a:attach()),('unmount',lambda a:detach())]: sub.add_parser(name).set_defaults(fn=fn)
+    p1=sub.add_parser('run'); p1.add_argument('stage',choices=STAGES); p1.add_argument('--base',default='original.wim',choices=['original.wim','vanilla-updated.wim']); p1.add_argument('--approve',action='store_true'); p1.set_defaults(fn=stage)
+    p1=sub.add_parser('collect'); p1.add_argument('--job'); p1.set_defaults(fn=collect)
+    p1=sub.add_parser('promote'); p1.add_argument('--approve',action='store_true'); p1.add_argument('--evidence',required=True); p1.set_defaults(fn=promote)
+    p1=sub.add_parser('boot-target'); p1.add_argument('--reference',action='store_true'); p1.add_argument('--network',action='store_true'); p1.add_argument('--name'); p1.add_argument('--port',type=int); p1.set_defaults(fn=boot_target)
+    p1=sub.add_parser('backup'); p1.add_argument('directory'); p1.set_defaults(fn=backup)
+    p1=sub.add_parser('plan'); p1.add_argument('--job'); p1.set_defaults(fn=plan)
+    p1=sub.add_parser('recover'); p1.add_argument('--confirm',action='store_true'); p1.set_defaults(fn=recover)
+    a=ap.parse_args(); R.mkdir(exist_ok=True); LOG.mkdir(exist_ok=True)
+    # A crash leaves lock directory; inspect processes before removing it manually.
+    try: LOCK.mkdir()
+    except FileExistsError: fail(f'Host lock exists: {LOCK}. Inspect running processes; remove only if stale.')
+    try: a.fn(a)
+    finally: LOCK.rmdir()
+if __name__=='__main__':
+    try: main()
+    except (RuntimeError,OSError,sp.CalledProcessError,ValueError) as e: print('ERROR:',e,file=sys.stderr); sys.exit(1)

@@ -1,0 +1,20 @@
+# Start=4, offline SYSTEM hive. This is not physical payload removal.
+wuauserv
+UsoSvc
+WaaSMedicSvc
+DoSvc
+DiagTrack
+dmwappushservice
+WSearch
+Spooler
+Fax
+WbioSrvc
+RetailDemo
+XboxGipSvc
+XblAuthManager
+XblGameSave
+XboxNetApiSvc
+edgeupdate
+edgeupdatem
+WinDefend
+WdNisSvc
