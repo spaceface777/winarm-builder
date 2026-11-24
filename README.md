@@ -1,4 +1,4 @@
-# WinARM image factory — v0.1.1 (integration draft)
+# WinARM image factory — v0.1.2 (integration draft)
 
 Build host: Apple Silicon macOS. Guest: Windows 11 IoT Enterprise LTSC 2024 ARM64. This is an experimental implementation for a disposable test-VM environment, **not a tested or fully stripped release**. No Windows binaries or proprietary inputs are bundled. Read each gate before proceeding. Never attach a physical disk to this builder. No `clean` is scripted. This repository assumes QEMU/HVF with NVMe storage; adapt only after we have evidence from your machine.
 
@@ -21,7 +21,11 @@ Required before `prepare`/`service`: extract native ARM64 Windows wimlib 1.14.5 
 
 ## Runtime disk space and v0.1.1 upgrade
 
-Preflight confirmed index 2 = IoTEnterpriseS and boot index 2. For an existing v0.1.0 configuration set `install_index` to 2 and keep `boot_index` at 2. Preserve your actual paths; `fod_dir` is no longer used. The example uses 60 GiB minimum free host space at prepare, a rough initial safety threshold, not a guarantee. The preflight's 25 GiB free is not sufficient for the whole build. Prefer 80–100 GiB or more free, especially with old trees and reference images. `export WINARM_RUNTIME=/Volumes/ROOMY/winarm-runtime` before **every** invocation, or keep the default `runtime/`. Use a local APFS volume for sparse files and cloning. Never change locations while a VM/mount is active; the state and lock live alongside the disks. The v0.1.1 runner explicitly waits for the anylinuxfs VM to exit at unmount. Confirm unmount succeeds before attaching to WinPE.
+Preflight confirmed index 2 = IoTEnterpriseS and boot index 2. For an existing v0.1.0 configuration set `install_index` to 2 and keep `boot_index` at 2. Preserve your actual paths; `fod_dir` is no longer used. The example uses 60 GiB minimum free host space at prepare, a rough initial safety threshold, not a guarantee. The preflight's 25 GiB free is not sufficient for the whole build. Prefer 80–100 GiB or more free, especially with old trees and reference images. `set -gx WINARM_RUNTIME /Volumes/ROOMY/winarm-runtime` (fish) before **every** invocation, or keep the default `runtime/`. Use a local APFS volume for sparse files and cloning. Never change locations while a VM/mount is active; the state and lock live alongside the disks. The v0.1.1 runner explicitly waits for the anylinuxfs VM to exit at unmount. Confirm unmount succeeds before attaching to WinPE.
+
+## v0.1.2 integration fix
+
+Do not recreate WORK. After updating source, `python3 builder.py run probe` stages a fresh guest job and extracts a native `findstr.exe` from the already-exported original WIM using macOS wimlib. It verifies the PE machine and logs SHA-256; guest startup then tests the executable before doing anything else. This is an untested workaround for the original Setup PE missing findstr. If prepare was incomplete, rerun `prepare` (existing verified files are reused). The mount point is created automatically before every mount. Mount/unmount operations now log to `logs/mount.log`. A successful `C:\r` automatically shuts down; a failed job stays visible. Use a fresh job rather than retrying an old request.
 
 ## 1. Initialize WORK once
 
@@ -67,13 +71,16 @@ python3 builder.py report
 
 `prepare` uses `anylinuxfs` (`ntfs3` by default, configurable), verifies the identity marker and copies input files with SHA-256 readback checks (MSUs with 40-hex filename suffix also SHA-1 checked). It exports the selected original WIM index to WORK using source-matching LZX compression (avoids unnecessary expansion). If your original ISO contains ESD instead, stop and send output. Stale package cohorts are refused; archive them on WORK between monthly builds. No macOS edits to extracted Windows trees: NFS is used only for ordinary files and WIM archives. The host lock and mount lease cover this runner; they cannot protect against manually launched unrelated QEMU/anylinuxfs processes. Do not mount a disk concurrently with any VM.
 
-When original Setup PE starts, Shift+F10, find WORK and run job (one line at interactive `cmd`, single `%`):
+When original Setup PE starts, Shift+F10. Use short commands to find the WORK volume, then run the root launcher:
 
 ```cmd
-for %D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %D:\WINARM-WORK.ID call %D:\guest\run.cmd
+diskpart
+list vol
+exit
+c:\r
 ```
 
-After SUCCESS or FAILED run `wpeutil shutdown`. Do not force power off except when necessary. Host automatically collects the job logs after QEMU exits. A queued job is one-shot; after a failure use a new `run` command, never reexecute the old request. The runner preserves old offline trees by renaming, never auto-erases them. They can occupy a lot of physical storage; after reviewing logs, delete obsolete trees **in WinPE** (e.g. `rd /s /q D:\offline-old-<verified-id>`), not via NFS. No power-off while DISM is still executing.
+Replace C with the actual WORK letter. The root launcher shuts down automatically on success; after FAILED run `wpeutil shutdown`. Do not force power off except when necessary. Host automatically collects the job logs after QEMU exits. A queued job is one-shot; after a failure use a new `run` command, never reexecute the old request. The runner preserves old offline trees by renaming, never auto-erases them. They can occupy a lot of physical storage; after reviewing logs, delete obsolete trees **in WinPE** (e.g. `rd /s /q D:\offline-old-<verified-id>`), not via NFS. No power-off while DISM is still executing.
 
 Optional after original PE probe succeeds:
 

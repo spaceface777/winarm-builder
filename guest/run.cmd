@@ -2,7 +2,9 @@
 setlocal EnableExtensions DisableDelayedExpansion
 set "WORK=%~d0"
 if not exist "%WORK%\WINARM-WORK.ID" exit /b 2
-findstr /x /c:"WINARM-WORK-V1" "%WORK%\WINARM-WORK.ID" >nul || exit /b 2
+set "WORKID="
+set /p "WORKID="<"%WORK%\WINARM-WORK.ID"
+if not "%WORKID%"=="WINARM-WORK-V1" (echo Invalid WORK marker. & exit /b 2)
 if not exist "%WORK%\request.cmd" (echo No job queued. & exit /b 2)
 call "%WORK%\request.cmd"
 if not defined JOBID exit /b 2
@@ -19,6 +21,12 @@ if not exist "%TEMP%" mkdir "%TEMP%"
 >"%JOB%\status.txt" echo running
 >"%JOB%\console.log" echo Start %date% %time% %STAGE% %JOBID%
 echo Job: %JOBID%  Stage: %STAGE%  Logs: %JOB%
+rem The original Setup PE has no findstr on PATH. Test the staged native binary first.
+set "PATH=%WORK%\tools\pe;%PATH%"
+if not exist "%WORK%\tools\pe\findstr.exe" (echo Missing staged findstr.exe & goto failed)
+call :exec "%WORK%\tools\pe\findstr.exe" /x /c:"WINARM-WORK-V1" "%WORK%\WINARM-WORK.ID" || goto failed
+rem Confirm the same name resolution used by the later scripts.
+call :exec findstr /x /c:"WINARM-WORK-V1" "%WORK%\WINARM-WORK.ID" || goto failed
 if /i "%STAGE%"=="probe" goto probe
 if /i "%STAGE%"=="service" goto service
 if /i "%STAGE%"=="prune" goto prune
@@ -153,12 +161,12 @@ goto success
 :success
 >"%JOB%\status.txt" echo success
 >>"%JOB%\console.log" echo Completed %date% %time%
-echo SUCCESS. Review logs. Shut down with wpeutil shutdown.
+echo SUCCESS. Review logs.
 exit /b 0
 :failed
 >"%JOB%\status.txt" echo failed
 >>"%JOB%\console.log" echo FAILED %date% %time%
-echo FAILED. Inspect %JOB%\console.log and last.txt. Do not retry same job; shut down and collect.
+echo FAILED. Logs: %JOB%\console.log and last.txt. Shut down and collect.
 exit /b 1
 :exec
 >>"%JOB%\console.log" echo [%date% %time%] %*

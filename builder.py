@@ -41,14 +41,19 @@ def attach():
     if mounted(): fail(f'{M} already mounted; unmount first (no concurrent access).')
     if state().get('vm_active'): fail('A VM lease is active; inspect process and use recover only after it exits.')
     if not WORK.is_file(): fail('Run init-work first.')
-    run(['sudo','anylinuxfs','mount','-t',cfg().get('ntfs_driver','ntfs3'),'--window','false',str(WORK)+'@s1',M]);
+    if M.is_symlink() or (M.exists() and not M.is_dir()): fail(f'Unsafe mount path: {M}')
+    if M.exists() and any(M.iterdir()): fail(f'Nonempty unmounted directory: {M}; inspect before mounting.')
+    log=LOG/'mount.log'
+    # anylinuxfs can remove the mount directory on every unmount.
+    run(['sudo','mkdir','-p',M],log=log)
+    run(['sudo','anylinuxfs','mount','-t',cfg().get('ntfs_driver','ntfs3'),'--window','false',str(WORK)+'@s1',M],log=log)
     if not mounted(): fail('Mount did not appear at expected path.')
     s=state(); s['mount_owned']=True; save(s)
     if not (M/'WINARM-WORK.ID').is_file(): fail('Missing WORK identity marker; refusing workspace writes. Unmount manually.')
     if (M/'WINARM-WORK.ID').read_text().strip()!='WINARM-WORK-V1': fail('Wrong WORK identity marker.')
 def detach():
     if not mounted(): return
-    run(['sync']); run(['sudo','anylinuxfs','unmount','--wait-for-vm=120',str(M)]);
+    run(['sync'],log=LOG/'mount.log'); run(['sudo','anylinuxfs','unmount','--wait-for-vm=120',str(M)],log=LOG/'mount.log')
     if mounted(): fail('WORK still mounted; refusing VM boot.')
     s=state(); s['mount_owned']=False; save(s)
 @contextlib.contextmanager
@@ -200,6 +205,29 @@ def make_pe(_):
         for n in ('bootmgr.efi','bootmgr'):
             if (vol/n).is_file(): run(['mcopy','-i',tmp,vol/n,'::/'])
     tmp.rename(dest); bw.unlink(); print('Experimental PE boot media created. Original ISO is the fallback.')
+def stage_pe_tools(w):
+    src=w/'inputs/original.wim'
+    if not src.is_file(): fail('Original WIM missing; run prepare first.')
+    dest=w/'tools/pe/findstr.exe'; dest.parent.mkdir(parents=True,exist_ok=True)
+    tmp=dest.with_suffix('.partial')
+    args=['wimlib-imagex','extract',str(src),'1','/Windows/System32/findstr.exe','--to-stdout']
+    log=LOG/'pe-tools.log'
+    print('+',shlex.join(args),flush=True)
+    with log.open('ab') as l, tmp.open('wb') as f:
+        l.write(('\n+ '+shlex.join(args)+'\n').encode()); l.flush()
+        rc=sp.call(args,stdout=f,stderr=l)
+    if rc: fail(f'Could not extract findstr.exe (exit {rc}); see {log}')
+    data=tmp.read_bytes()
+    if not is_arm64_pe(data): fail('Extracted findstr.exe is not an ARM64/ARM64X PE executable; see pe-tools.log')
+    if dest.exists() and digest(dest)==digest(tmp): tmp.unlink()
+    else: os.replace(tmp,dest)
+    with log.open('a') as l: l.write(f'{dest.name} sha256={digest(dest)} size={dest.stat().st_size}\n')
+
+def is_arm64_pe(data):
+    if len(data)<64 or data[:2]!=b'MZ': return False
+    off=int.from_bytes(data[60:64],'little')
+    return off+6<=len(data) and data[off:off+4]==b'PE\0\0' and int.from_bytes(data[off+4:off+6],'little') in (0xaa64,0xa64e)
+
 def stage(a):
     c=cfg(); s=state(); tag=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+a.stage+'-'+uuid.uuid4().hex[:6]
     if a.stage in ('prune','deploy') and not a.approve: fail('Explicit --approve required after reviewing previous inventory and pending servicing.')
@@ -213,6 +241,8 @@ def stage(a):
         disk=R/'reference.raw'
         if not disk.is_file() or (a.stage=='recapture' and not a.approve): fail('Requires reference.raw; recapture requires --approve after sysprep/shutdown.')
     with workspace() as w:
+        if not (w/'inputs/manifest.json').is_file() or not (w/'tools/wimlib/wimlib-imagex.exe').is_file(): fail('Preparation incomplete; run prepare first.')
+        stage_pe_tools(w)
         j=w/'jobs'/tag; j.mkdir()
         if a.stage=='service' and not (w/'inputs'/a.base).exists() and a.base=='original.wim': fail('Run prepare')
         if a.stage=='service' and a.base=='vanilla-updated.wim' and not (w/'artifacts'/a.base).exists(): fail('No promoted master')
@@ -233,8 +263,9 @@ def stage(a):
         for f in (ROOT/'guest').iterdir():
             if f.is_file(): copy_verified(f,w/'guest'/f.name)
         for f in (ROOT/'config').glob('*.txt'): copy_verified(f,w/'config'/f.name)
+        copy_verified(ROOT/'guest'/'r.cmd',w/'r.cmd')
     s=state(); s['jobs'].append({'id':tag,'stage':a.stage,'status':'queued'}); save(s)
-    print('If original ISO boots to Setup, press Shift+F10 (Fn+Shift+F10 on Mac), then locate WORK and run guest\\run.cmd. For disk stages follow README manual partition steps first.')
+    print('Setup: Shift+F10, diskpart, list vol, exit, then C:\\r (replace C with WORK letter). For disk stages follow the manual partition prompts.')
     vm(c,tag,disk=disk)
     collect(argparse.Namespace(job=tag))
 def collect(a):

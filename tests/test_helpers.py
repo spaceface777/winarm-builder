@@ -21,6 +21,12 @@ class Helpers(unittest.TestCase):
             self.assertEqual([f.name for f in builder.ssh_inputs({'updates_dir':tmp})],list(builder.SSH_CABS))
             (root/builder.SSH_CABS[0]).unlink()
             with self.assertRaises(RuntimeError): builder.ssh_inputs({'updates_dir':tmp})
+    def test_arm64_pe(self):
+        data=bytearray(128); data[:2]=b'MZ'; data[60:64]=(64).to_bytes(4,'little'); data[64:68]=b'PE\0\0'
+        for machine in (0xaa64,0xa64e):
+            data[68:70]=machine.to_bytes(2,'little'); self.assertTrue(builder.is_arm64_pe(data))
+        data[68:70]=(0x8664).to_bytes(2,'little'); self.assertFalse(builder.is_arm64_pe(data))
+        self.assertFalse(builder.is_arm64_pe(b'MZ'))
     def test_atomic(self):
         with tempfile.TemporaryDirectory() as tmp:
             f=pathlib.Path(tmp)/'state.json'; builder.atomic(f,{'status':'queued'}); builder.atomic(f,{'status':'done'})
