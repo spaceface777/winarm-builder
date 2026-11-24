@@ -32,4 +32,13 @@ class Helpers(unittest.TestCase):
             f=pathlib.Path(tmp)/'state.json'; builder.atomic(f,{'status':'queued'}); builder.atomic(f,{'status':'done'})
             self.assertEqual(builder.json.loads(f.read_text()),{'status':'done'})
             self.assertFalse(f.with_suffix('.tmp').exists())
+    def test_guest_call_help_not_forwarded(self):
+        # CMD CALL intercepts /? even when intended for a subroutine argument.
+        root=pathlib.Path(__file__).resolve().parents[1]
+        for script in (root/'guest').glob('*.cmd'):
+            for i,line in enumerate(script.read_text().splitlines(),1):
+                if line.strip().lower().startswith('call '):
+                    self.assertNotIn('/?',line,f'{script.name}:{i}')
+        probe=(root/'guest'/'run.cmd').read_text().split(':probe\n',1)[1].split(':service\n',1)[0]
+        self.assertIn('/Get-WimInfo',probe)
 if __name__=='__main__': unittest.main()

@@ -38,7 +38,7 @@ goto failed
 :probe
 call :exec ver || goto failed
 call :exec set PROCESSOR_ARCHITECTURE || goto failed
-call :exec dism /English /? || goto failed
+call :exec dism %DOP% /Get-WimInfo /WimFile:"%WORK%\inputs\original.wim" /Index:1 || goto failed
 call :exec "%WIMLIB%" --version || goto failed
 call :exec "%WIMLIB%" info "%WORK%\inputs\original.wim" || goto failed
 call :disks || goto failed

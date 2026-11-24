@@ -1,4 +1,4 @@
-# WinARM image factory — v0.1.2 (integration draft)
+# WinARM image factory — v0.1.3 (integration draft)
 
 Build host: Apple Silicon macOS. Guest: Windows 11 IoT Enterprise LTSC 2024 ARM64. This is an experimental implementation for a disposable test-VM environment, **not a tested or fully stripped release**. No Windows binaries or proprietary inputs are bundled. Read each gate before proceeding. Never attach a physical disk to this builder. No `clean` is scripted. This repository assumes QEMU/HVF with NVMe storage; adapt only after we have evidence from your machine.
 
@@ -22,6 +22,10 @@ Required before `prepare`/`service`: extract native ARM64 Windows wimlib 1.14.5 
 ## Runtime disk space and v0.1.1 upgrade
 
 Preflight confirmed index 2 = IoTEnterpriseS and boot index 2. For an existing v0.1.0 configuration set `install_index` to 2 and keep `boot_index` at 2. Preserve your actual paths; `fod_dir` is no longer used. The example uses 60 GiB minimum free host space at prepare, a rough initial safety threshold, not a guarantee. The preflight's 25 GiB free is not sufficient for the whole build. Prefer 80–100 GiB or more free, especially with old trees and reference images. `set -gx WINARM_RUNTIME /Volumes/ROOMY/winarm-runtime` (fish) before **every** invocation, or keep the default `runtime/`. Use a local APFS volume for sparse files and cloning. Never change locations while a VM/mount is active; the state and lock live alongside the disks. The v0.1.1 runner explicitly waits for the anylinuxfs VM to exit at unmount. Confirm unmount succeeds before attaching to WinPE.
+
+## v0.1.3 integration fix
+
+The v0.1.2 probe reached ARM64 architecture detection, but `CALL :exec dism /English /?` displayed CALL help rather than executing DISM. Replace the help invocation with read-only `DISM /Get-WimInfo` on index 1 of the exported single-edition WIM. This also tests WIM access through DISM. The new static test prevents forwarding `/?` via CALL in guest batch scripts; it is not a Windows execution test. No need to rerun prepare or recreate WORK. Queue a new probe, use `c:\r` (substitute the actual WORK drive letter), then collect diagnostics.
 
 ## v0.1.2 integration fix
 
