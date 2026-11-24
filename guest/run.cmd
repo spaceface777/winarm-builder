@@ -47,6 +47,7 @@ goto success
 if /i "%BASE%"=="original.wim" (set "SOURCE=%WORK%\inputs\original.wim") else (set "SOURCE=%ART%\vanilla-updated.wim")
 if not exist "%SOURCE%" goto failed
 if exist "%ART%\vanilla-candidate.wim" (echo Existing candidate. Archive manually. & goto failed)
+if "%RESUME_SSH%"=="1" goto resumessh
 call :fresh || goto failed
 call :exec dism %DOP% /Apply-Image /ImageFile:"%SOURCE%" /Index:1 /ApplyDir:"%OFF%" /CheckIntegrity || goto failed
 call :inventory before || goto failed
@@ -55,18 +56,38 @@ findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\before-ssh.txt" >nul
 if errorlevel 1 (
   call :installssh || goto failed
 )
+goto preupdates
+:resumessh
+if /i not "%BASE%"=="original.wim" (echo Resume requires original.wim & goto failed)
+if not exist "%OFF%\Windows\System32\config\SYSTEM" goto failed
+if exist "%WORK%\offline-source.txt" goto failed
+if exist "%ART%\vanilla-candidate.wim.partial.wim" goto failed
+call :inventory before || goto failed
+findstr /i /r /c:"EditionID *REG_SZ *IoTEnterpriseS *$" "%JOB%\before-version.txt" >nul || (echo Resume edition check failed & goto failed)
+findstr /i /r /c:"UBR *REG_DWORD *0x6ce *$" "%JOB%\before-version.txt" >nul || (echo Resume UBR check failed & goto failed)
+findstr /i /c:"Install Pending" /c:"Uninstall Pending" "%JOB%\before-packages.txt" >nul && (echo Resume blocked by pending packages & goto failed)
+if exist "%OFF%\Windows\WinSxS\pending.xml" (echo Resume blocked by pending.xml & goto failed)
+:preupdates
 call :sshstate pre-lcu-ssh || goto failed
+if "%RESUME_SSH%"=="1" (
+  findstr /i /c:"Image Version: 10.0.26100.1742" "%JOB%\pre-lcu-ssh.txt" >nul || (echo Resume build check failed & goto failed)
+)
 findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\pre-lcu-ssh.txt" >nul || (echo OpenSSH capability not installed. Stop before LCU. & goto failed)
+>"%JOB%\checkpoint.txt" echo pre-lcu-ssh-verified
 if /i "%BASE%"=="original.wim" if defined PREREQ (
   call :exec dism %DOP% /Image:"%OFF%" /Add-Package /PackagePath:"%WORK%\inputs\prereq\%PREREQ%" || goto failed
 )
+>>"%JOB%\checkpoint.txt" echo prerequisite-pass-complete
 if not exist "%WORK%\inputs\os\%LCU%" goto failed
 call :exec dism %DOP% /Image:"%OFF%" /Add-Package /PackagePath:"%WORK%\inputs\os\%LCU%" || goto failed
+>>"%JOB%\checkpoint.txt" echo lcu-complete
 for %%F in ("%WORK%\inputs\dotnet\*.msu") do if exist "%%~fF" (call :exec dism %DOP% /Image:"%OFF%" /Add-Package /PackagePath:"%%~fF" || goto failed)
+>>"%JOB%\checkpoint.txt" echo dotnet-complete
 call :inventory after || goto failed
 call :sshstate post-lcu-ssh || goto failed
 findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\post-lcu-ssh.txt" >nul || (echo OpenSSH capability not installed after LCU. & goto failed)
 call :capture "%OFF%" "%ART%\vanilla-candidate.wim" || goto failed
+>>"%JOB%\checkpoint.txt" echo candidate-captured
 >"%WORK%\offline-source.txt" echo candidate
 >"%JOB%\next.txt" echo Candidate only. Check pending states, online scan and recovery/independent products before promotion.
 goto success
@@ -191,15 +212,9 @@ if exist "%SystemRoot%\System32\expand.exe" for %%F in (OpenSSH-Server-Package.c
   call :exec expand.exe -D "%SSHDIR%\%%F" || exit /b 1
   copy /y "%JOB%\last.txt" "%JOB%\%%F-list.txt" >nul || exit /b 1
 )
-if /i "%SSH_METHOD%"=="capability" (
-  call :exec dism %DOP% /Image:"%OFF%" /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /Source:"%SSHDIR%" /LimitAccess || exit /b 1
-  exit /b 0
-)
-if /i not "%SSH_METHOD%"=="package" exit /b 1
-rem The large ARM64 CAB is the candidate full payload; inspect before adding. No IgnoreCheck.
-call :exec dism %DOP% /Image:"%OFF%" /Get-PackageInfo /PackagePath:"%SSHDIR%\OpenSSH-Server-Package-arm64.cab" || exit /b 1
-copy /y "%JOB%\last.txt" "%JOB%\openssh-package-info.txt" >nul || exit /b 1
-call :exec dism %DOP% /Image:"%OFF%" /Add-Package /PackagePath:"%SSHDIR%\OpenSSH-Server-Package-arm64.cab" || exit /b 1
+rem Use verified canonical FoD source name, not UUP download name.
+if not exist "%SSHDIR%\OpenSSH-Server-Package~31bf3856ad364e35~arm64~~.cab" exit /b 1
+call :exec dism %DOP% /Image:"%OFF%" /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /Source:"%SSHDIR%" /LimitAccess || exit /b 1
 exit /b 0
 :refvolume
 call :disks || exit /b 1

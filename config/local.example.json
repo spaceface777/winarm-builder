@@ -28,6 +28,6 @@
   "prereq_target_kb": "kb5060842",
   "ntfs_driver": "ntfs3",
   "openssh_dir": "",
-  "openssh_install_method": "package",
+  "openssh_install_method": "capability",
   "prepare_min_free_gib": 60
 }

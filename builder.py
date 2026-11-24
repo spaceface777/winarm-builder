@@ -5,6 +5,7 @@ ROOT=p.Path(__file__).resolve().parent
 R=p.Path(os.environ.get('WINARM_RUNTIME',str(ROOT/'runtime'))).expanduser().resolve(); LOG=R/'logs'; M=p.Path('/Volumes/WINARM_WORK'); WORK=R/'work.raw'
 CFG=ROOT/'config'/'local.json'; STATE=R/'state.json'; LOCK=R/'lock'
 SSH_CABS=('OpenSSH-Server-Package.cab','OpenSSH-Server-Package-arm64.cab','OpenSSH-Server-Package-arm64_e5f44f05.cab')
+SSH_CANONICAL='OpenSSH-Server-Package~31bf3856ad364e35~arm64~~.cab'
 STAGES=('probe','service','prune','deploy','reference','reference-report','recapture')
 
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -138,6 +139,90 @@ def ssh_inputs(c):
     if missing: fail('Missing/empty OpenSSH UUP CABs: '+', '.join(missing))
     return files
 
+def stage_ssh_source(w):
+    folder=w/'inputs/openssh'
+    payload=folder/SSH_CABS[1]
+    if not payload.is_file() or not payload.stat().st_size: fail('Missing staged ARM64 OpenSSH CAB')
+    canonical=folder/SSH_CANONICAL
+    sha=copy_verified(payload,canonical)
+    for f in folder.iterdir():
+        if f.name.startswith('._') and f.suffix.lower()=='.cab' and f.is_file() and not f.is_symlink():
+            with f.open('rb') as fp: magic=fp.read(4)
+            if magic!=b'\x00\x05\x16\x07': fail(f'Unexpected hidden CAB: {f}')
+            f.unlink()
+    with (LOG/'inputs-check.log').open('a') as l: l.write(f'OpenSSH canonical source: {canonical.name} sha256={sha}\n')
+    return sha
+
+def check_ssh_resume(w, s, base):
+    # One-time migration from v0.1.4's exact known pre-LCU failure, not generic resume.
+    if base!='original.wim': fail('SSH resume requires original.wim base')
+    jobs=[j for j in s['jobs'] if j['stage']=='service']
+    if not jobs: fail('SSH resume needs the prior failed service job')
+    prior=jobs[-1]
+    if prior['status']!='failed': fail('Most recent service job is not failed')
+    d=w/'jobs'/prior['id']
+    request=json.loads((d/'request.json').read_text())
+    last=(d/'last.txt').read_text(errors='replace').lower()
+    console=(d/'console.log').read_text(errors='replace').lower()
+    normalized=console.replace(chr(92),'/')
+    if (request.get('base')!='original.wim' or request.get('openssh_install_method')!='package'
+        or request.get('resume_from_ssh') or '0x800f081f' not in last or 'openssh-server-package' not in last
+        or '/add-package /packagepath:' not in console or '/inputs/openssh/openssh-server-package-arm64.cab' not in normalized
+        or any(x in normalized for x in ('/inputs/prereq/','/inputs/os/','/inputs/dotnet/'))):
+        fail('Prior job does not match the known OpenSSH failure before updates; manual review needed')
+    if not (w/'offline/Windows/System32/config/SYSTEM').is_file(): fail('Missing existing offline Windows tree')
+    if (w/'offline-source.txt').exists() or any((w/'artifacts').glob('vanilla-candidate*')): fail('Existing candidate or offline source marker; refusing SSH resume')
+    return prior['id']
+
+def msu_files(folder):
+    """Real, visible MSU names only; pathlib.glob also matches AppleDouble files."""
+    if not folder.is_dir(): return []
+    return sorted((f for f in folder.iterdir() if not f.name.startswith('.') and f.suffix.lower()=='.msu' and f.is_file() and not f.is_symlink()), key=lambda f:f.name.lower())
+
+def kb_matches(files,kb):
+    if not re.fullmatch(r'kb[0-9]+',kb,re.I): fail(f'Invalid configured KB: {kb!r}')
+    return [f for f in files if re.search(r'-'+re.escape(kb)+r'-arm64(?:[_.-]|$)',f.name,re.I)]
+
+def package_cohorts(w,c):
+    """Validate every MSU cohort before DISM sees its directory; keep evidence on host."""
+    log=LOG/'inputs-check.log'; errors=[]; selected={}
+    with log.open('a') as l:
+        def note(msg):
+            print(msg,flush=True); l.write(msg+'\n'); l.flush()
+        note(f'\n{now()} MSU inventory; target={c.get("target_kb")!r}; prerequisite={c.get("prereq_target_kb")!r}')
+        for category,kbs in [('os',c['os_kbs']),('prereq',c.get('prereq_kbs',[])),('dotnet',c['dotnet_kbs'])]:
+            folder=w/'inputs'/category
+            note(f'{folder}: configured={kbs!r}')
+            if not folder.is_dir(): errors.append(f'Missing directory: {folder}'); continue
+            # Only remove verified AppleDouble metadata from the staging directories, never source downloads.
+            for f in sorted(folder.iterdir()):
+                note(f'  {f.name!r} ({f.stat().st_size} bytes)' if f.is_file() else f'  {f.name!r} (not a file)')
+                if f.name.startswith('._') and f.suffix.lower()=='.msu' and f.is_file() and not f.is_symlink():
+                    with f.open('rb') as fp: magic=fp.read(4)
+                    if magic==b'\x00\x05\x16\x07':
+                        f.unlink(); note(f'  Removed AppleDouble metadata: {f.name!r}')
+                    else: errors.append(f'Unexpected hidden MSU (not AppleDouble): {f}')
+            files=msu_files(folder)
+            for f in folder.iterdir():
+                if f.suffix.lower()=='.msu' and f not in files: errors.append(f'Unexpected MSU entry: {f}')
+            for kb in kbs:
+                matches=kb_matches(files,kb); note(f'  {kb}: {len(matches)} match(es): {[f.name for f in matches]}')
+                if len(matches)!=1: errors.append(f'{category}: expected exactly one {kb}, got {len(matches)}: {[f.name for f in matches]}')
+                elif matches[0].stat().st_size==0: errors.append(f'Empty MSU: {matches[0]}')
+                elif not re.fullmatch(r'[A-Za-z0-9_.-]+',matches[0].name): errors.append(f'Unsafe MSU name: {matches[0].name}')
+                else: selected[(category,kb.lower())]=matches[0].name
+            for f in files:
+                if not any(kb_matches([f],kb) for kb in kbs): errors.append(f'Unexpected MSU in cohort: {f}')
+        if ('os',c['target_kb'].lower()) not in selected: errors.append(f'Target LCU {c["target_kb"]!r} not selected in OS cohort')
+        if c.get('prereq_target_kb') and ('prereq',c['prereq_target_kb'].lower()) not in selected: errors.append(f'Prerequisite {c["prereq_target_kb"]!r} not selected')
+        for error in errors: note('ERROR: '+error)
+    if errors: fail(f'MSU inventory failed; see {log}. Run prepare if a required file is missing, or correct local.json if the configured cohort is wrong.')
+    return selected
+
+def check_inputs(_):
+    with workspace() as w: package_cohorts(w,cfg())
+    print('MSU inventory passed.')
+
 def prepare(_):
     c=cfg(); source=path(c['updates_dir']); wtools=path(c['wimlib_arm64_dir'])
     cabs=ssh_inputs(c)
@@ -164,19 +249,20 @@ def prepare(_):
         for category, kbs in [('os',c['os_kbs']),('prereq',c.get('prereq_kbs',[])),('dotnet',c['dotnet_kbs'])]:
             folder=w/'inputs'/category
             # Exact configured cohort only; move stale packages away rather than silently adding them.
-            for f in folder.glob('*.msu'):
-                if not any(re.search(r'-'+re.escape(k)+r'-arm64',f.name,re.I) for k in kbs): fail(f'Stale package in {folder}: {f.name}; archive/remove manually before continuing.')
+            for f in msu_files(folder):
+                if not any(kb_matches([f],k) for k in kbs): fail(f'Stale package in {folder}: {f.name}; archive/remove manually before continuing.')
             for kb in kbs:
-                matches=[f for f in source.glob('*.msu') if re.search(r'-'+re.escape(kb)+r'-arm64',f.name,re.I)]
+                matches=kb_matches(msu_files(source),kb)
                 if len(matches)!=1: fail(f'Expected exactly one ARM64 {kb} MSU in {source}, found {len(matches)}')
                 dst=folder/matches[0].name; manifest['files'][str(dst.relative_to(w))]=copy_verified(matches[0],dst)
         if not (wtools/'wimlib-imagex.exe').is_file(): fail('Extract ARM64 wimlib ZIP; wimlib-imagex.exe must be directly in wimlib_arm64_dir')
         for f in wtools.iterdir():
             if f.is_file(): copy_verified(f,w/'tools/wimlib'/f.name)
         for f in (w/'inputs/openssh').glob('*.cab'):
-            if f.name not in SSH_CABS: fail(f'Unexpected OpenSSH CAB {f}; archive before continuing.')
+            if f.name not in (*SSH_CABS,SSH_CANONICAL) and not f.name.startswith('._'): fail(f'Unexpected OpenSSH CAB {f}; archive before continuing.')
         for f in cabs:
             manifest['files']['inputs/openssh/'+f.name]=copy_verified(f,w/'inputs/openssh'/f.name)
+        manifest['files']['inputs/openssh/'+SSH_CANONICAL]=stage_ssh_source(w)
         if c.get('drivers_dir'):
             d=path(c['drivers_dir']);
             if not d.is_dir(): fail('drivers_dir missing')
@@ -188,6 +274,7 @@ def prepare(_):
         for f in (ROOT/'guest').iterdir():
             if f.is_file(): copy_verified(f,w/'guest'/f.name)
         for f in (ROOT/'config').glob('*.txt'): copy_verified(f,w/'config'/f.name)
+        package_cohorts(w,c)
         atomic(w/'inputs/manifest.json',manifest)
     print('Prepared WORK; run probe next.')
 def make_pe(_):
@@ -232,6 +319,7 @@ def stage(a):
     c=cfg(); s=state(); tag=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+a.stage+'-'+uuid.uuid4().hex[:6]
     if a.stage in ('prune','deploy') and not a.approve: fail('Explicit --approve required after reviewing previous inventory and pending servicing.')
     if a.stage=='service' and a.base not in ('original.wim','vanilla-updated.wim'): fail('Invalid base')
+    if a.resume_from_ssh and a.stage!='service': fail('--resume-from-ssh is only valid for service')
     disk=None
     if a.stage in ('deploy','reference'):
         disk=R/('target.raw' if a.stage=='deploy' else 'reference.raw')
@@ -242,6 +330,9 @@ def stage(a):
         if not disk.is_file() or (a.stage=='recapture' and not a.approve): fail('Requires reference.raw; recapture requires --approve after sysprep/shutdown.')
     with workspace() as w:
         if not (w/'inputs/manifest.json').is_file() or not (w/'tools/wimlib/wimlib-imagex.exe').is_file(): fail('Preparation incomplete; run prepare first.')
+        selected=package_cohorts(w,c) if a.stage=='service' else {}
+        prior=check_ssh_resume(w,s,a.base) if a.resume_from_ssh else ''
+        if a.stage=='service': stage_ssh_source(w)
         stage_pe_tools(w)
         j=w/'jobs'/tag; j.mkdir()
         if a.stage=='service' and not (w/'inputs'/a.base).exists() and a.base=='original.wim': fail('Run prepare')
@@ -249,17 +340,13 @@ def stage(a):
         required={'prune':'vanilla-updated.wim','deploy':'pruned.wim','reference':'vanilla-candidate.wim'}.get(a.stage)
         if required and not (w/'artifacts'/required).is_file(): fail('Missing '+required)
         # job IDs and stage tokens are generated, not shell input.
-        latest=[f.name for f in (w/'inputs/os').glob('*.msu') if re.search('-'+re.escape(c['target_kb'])+'-arm64',f.name,re.I)]
-        if a.stage=='service' and len(latest)!=1: fail('Target LCU missing or ambiguous')
-        if any(not re.fullmatch(r'[A-Za-z0-9_.-]+',x) for x in latest): fail('Unsafe MSU name')
-        prereq=[f.name for f in (w/'inputs/prereq').glob('*.msu') if c.get('prereq_target_kb') and re.search('-'+re.escape(c['prereq_target_kb'])+'-arm64',f.name,re.I)]
-        if a.stage=='service' and a.base=='original.wim' and c.get('prereq_target_kb') and len(prereq)!=1: fail('Prerequisite target MSU missing or ambiguous')
-        if any(not re.fullmatch(r'[A-Za-z0-9_.-]+',x) for x in prereq): fail('Unsafe prerequisite filename')
-        ssh_method=c.get('openssh_install_method','package')
-        if ssh_method not in ('package','capability'): fail('openssh_install_method must be package or capability')
-        request=f'@set "JOBID={tag}"\n@set "STAGE={a.stage}"\n@set "BASE={a.base}"\n@set "LCU={latest[0] if latest else ""}"\n@set "PREREQ={prereq[0] if prereq else ""}"\n@set "SSH_METHOD={ssh_method}"\n'
+        latest=selected.get(('os',c['target_kb'].lower()),'')
+        prereq=selected.get(('prereq',c.get('prereq_target_kb','').lower()),'')
+        # v0.1.4's package setting is migrated to the verified capability method.
+        ssh_method='capability'
+        request=f'@set "JOBID={tag}"\n@set "STAGE={a.stage}"\n@set "BASE={a.base}"\n@set "LCU={latest}"\n@set "PREREQ={prereq}"\n@set "SSH_METHOD={ssh_method}"\n@set "RESUME_SSH={int(a.resume_from_ssh)}"\n'
         (w/'request.cmd').write_bytes(request.replace('\n','\r\n').encode('ascii'))
-        atomic(j/'request.json',{'job':tag,'stage':a.stage,'base':a.base,'openssh_install_method':ssh_method,'created':now()})
+        atomic(j/'request.json',{'job':tag,'stage':a.stage,'base':a.base,'openssh_install_method':ssh_method,'resume_from_ssh':a.resume_from_ssh,'prior_job':prior,'created':now()})
         for f in (ROOT/'guest').iterdir():
             if f.is_file(): copy_verified(f,w/'guest'/f.name)
         for f in (ROOT/'config').glob('*.txt'): copy_verified(f,w/'config'/f.name)
@@ -346,8 +433,8 @@ def recover(a):
     s=state(); s.pop('vm_active',None); s['mount_owned']=False; save(s); print('Cleared lease. Check NTFS clean state before next mount.')
 def main():
     ap=argparse.ArgumentParser(); sub=ap.add_subparsers(dest='cmd',required=True)
-    for name,fn in [('preflight',preflight),('init-work',init_work),('prepare',prepare),('make-pe',make_pe),('report',report),('status',lambda a: print(json.dumps(state(),indent=2))),('boot-pe',lambda a:vm(cfg(),'manual-pe-'+uuid.uuid4().hex[:6])),('mount',lambda a:attach()),('unmount',lambda a:detach())]: sub.add_parser(name).set_defaults(fn=fn)
-    p1=sub.add_parser('run'); p1.add_argument('stage',choices=STAGES); p1.add_argument('--base',default='original.wim',choices=['original.wim','vanilla-updated.wim']); p1.add_argument('--approve',action='store_true'); p1.set_defaults(fn=stage)
+    for name,fn in [('preflight',preflight),('init-work',init_work),('prepare',prepare),('check-inputs',check_inputs),('make-pe',make_pe),('report',report),('status',lambda a: print(json.dumps(state(),indent=2))),('boot-pe',lambda a:vm(cfg(),'manual-pe-'+uuid.uuid4().hex[:6])),('mount',lambda a:attach()),('unmount',lambda a:detach())]: sub.add_parser(name).set_defaults(fn=fn)
+    p1=sub.add_parser('run'); p1.add_argument('stage',choices=STAGES); p1.add_argument('--base',default='original.wim',choices=['original.wim','vanilla-updated.wim']); p1.add_argument('--approve',action='store_true'); p1.add_argument('--resume-from-ssh',action='store_true',help='reuse existing offline tree after the verified v0.1.4 SSH failure only'); p1.set_defaults(fn=stage)
     p1=sub.add_parser('collect'); p1.add_argument('--job'); p1.set_defaults(fn=collect)
     p1=sub.add_parser('promote'); p1.add_argument('--approve',action='store_true'); p1.add_argument('--evidence',required=True); p1.set_defaults(fn=promote)
     p1=sub.add_parser('boot-target'); p1.add_argument('--reference',action='store_true'); p1.add_argument('--network',action='store_true'); p1.add_argument('--name'); p1.add_argument('--port',type=int); p1.set_defaults(fn=boot_target)
