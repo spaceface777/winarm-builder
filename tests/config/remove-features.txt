@@ -1,0 +1,4 @@
+# Keep multimedia, .NET, MSI, RDP, shell and AppX infrastructure.
+Printing-PrintToPDFServices-Features
+Printing-XPSServices-Features
+Printing-Foundation-InternetPrinting-Client

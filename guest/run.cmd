@@ -42,11 +42,13 @@ if exist "%ART%\vanilla-candidate.wim" (echo Existing candidate. Archive manuall
 call :fresh || goto failed
 call :exec dism %DOP% /Apply-Image /ImageFile:"%SOURCE%" /Index:1 /ApplyDir:"%OFF%" /CheckIntegrity || goto failed
 call :inventory before || goto failed
-call :exec dism %DOP% /Image:"%OFF%" /Get-CapabilityInfo /CapabilityName:OpenSSH.Server~~~~0.0.1.0 || goto failed
-findstr /i /c:"State : Installed" "%JOB%\last.txt" >nul
+call :sshstate before-ssh || goto failed
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\before-ssh.txt" >nul
 if errorlevel 1 (
-  call :exec dism %DOP% /Image:"%OFF%" /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /Source:"%WORK%\inputs\fod" /LimitAccess || goto failed
+  call :installssh || goto failed
 )
+call :sshstate pre-lcu-ssh || goto failed
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\pre-lcu-ssh.txt" >nul || (echo OpenSSH capability not installed. Stop before LCU. & goto failed)
 if /i "%BASE%"=="original.wim" if defined PREREQ (
   call :exec dism %DOP% /Image:"%OFF%" /Add-Package /PackagePath:"%WORK%\inputs\prereq\%PREREQ%" || goto failed
 )
@@ -54,6 +56,8 @@ if not exist "%WORK%\inputs\os\%LCU%" goto failed
 call :exec dism %DOP% /Image:"%OFF%" /Add-Package /PackagePath:"%WORK%\inputs\os\%LCU%" || goto failed
 for %%F in ("%WORK%\inputs\dotnet\*.msu") do if exist "%%~fF" (call :exec dism %DOP% /Image:"%OFF%" /Add-Package /PackagePath:"%%~fF" || goto failed)
 call :inventory after || goto failed
+call :sshstate post-lcu-ssh || goto failed
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\post-lcu-ssh.txt" >nul || (echo OpenSSH capability not installed after LCU. & goto failed)
 call :capture "%OFF%" "%ART%\vanilla-candidate.wim" || goto failed
 >"%WORK%\offline-source.txt" echo candidate
 >"%JOB%\next.txt" echo Candidate only. Check pending states, online scan and recovery/independent products before promotion.
@@ -166,6 +170,29 @@ type "%JOB%\last.txt"
 >>"%JOB%\console.log" echo RC=%RC%
 if "%RC%"=="3010" (>>"%JOB%\reboot-required.txt" echo %* & exit /b 0)
 exit /b %RC%
+:sshstate
+call :exec dism %DOP% /Image:"%OFF%" /Get-CapabilityInfo /CapabilityName:OpenSSH.Server~~~~0.0.1.0 || exit /b 1
+copy /y "%JOB%\last.txt" "%JOB%\%~1.txt" >nul || exit /b 1
+if exist "%OFF%\Windows\System32\OpenSSH\sshd.exe" dir "%OFF%\Windows\System32\OpenSSH\*.exe" >"%JOB%\%~1-files.txt" 2>&1
+exit /b 0
+:installssh
+set "SSHDIR=%WORK%\inputs\openssh"
+for %%F in (OpenSSH-Server-Package.cab OpenSSH-Server-Package-arm64.cab OpenSSH-Server-Package-arm64_e5f44f05.cab) do if not exist "%SSHDIR%\%%F" exit /b 1
+rem Inventory all three downloads, without treating metadata/delta CABs as independent CBS packages.
+if exist "%SystemRoot%\System32\expand.exe" for %%F in (OpenSSH-Server-Package.cab OpenSSH-Server-Package-arm64.cab OpenSSH-Server-Package-arm64_e5f44f05.cab) do (
+  call :exec expand.exe -D "%SSHDIR%\%%F" || exit /b 1
+  copy /y "%JOB%\last.txt" "%JOB%\%%F-list.txt" >nul || exit /b 1
+)
+if /i "%SSH_METHOD%"=="capability" (
+  call :exec dism %DOP% /Image:"%OFF%" /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /Source:"%SSHDIR%" /LimitAccess || exit /b 1
+  exit /b 0
+)
+if /i not "%SSH_METHOD%"=="package" exit /b 1
+rem The large ARM64 CAB is the candidate full payload; inspect before adding. No IgnoreCheck.
+call :exec dism %DOP% /Image:"%OFF%" /Get-PackageInfo /PackagePath:"%SSHDIR%\OpenSSH-Server-Package-arm64.cab" || exit /b 1
+copy /y "%JOB%\last.txt" "%JOB%\openssh-package-info.txt" >nul || exit /b 1
+call :exec dism %DOP% /Image:"%OFF%" /Add-Package /PackagePath:"%SSHDIR%\OpenSSH-Server-Package-arm64.cab" || exit /b 1
+exit /b 0
 :refvolume
 call :disks || exit /b 1
 echo Assign W: to the reference Windows partition, not WORK.

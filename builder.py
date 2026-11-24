@@ -2,8 +2,9 @@
 """Host orchestrator. Requires Python 3.10+, Apple Silicon macOS. No pip deps."""
 import argparse, contextlib, datetime as dt, hashlib, json, os, pathlib as p, plistlib, re, shlex, shutil, subprocess as sp, sys, uuid, zipfile
 ROOT=p.Path(__file__).resolve().parent
-R=ROOT/'runtime'; LOG=R/'logs'; M=p.Path('/Volumes/WINARM_WORK'); WORK=R/'work.raw'
+R=p.Path(os.environ.get('WINARM_RUNTIME',str(ROOT/'runtime'))).expanduser().resolve(); LOG=R/'logs'; M=p.Path('/Volumes/WINARM_WORK'); WORK=R/'work.raw'
 CFG=ROOT/'config'/'local.json'; STATE=R/'state.json'; LOCK=R/'lock'
+SSH_CABS=('OpenSSH-Server-Package.cab','OpenSSH-Server-Package-arm64.cab','OpenSSH-Server-Package-arm64_e5f44f05.cab')
 STAGES=('probe','service','prune','deploy','reference','reference-report','recapture')
 
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -40,14 +41,14 @@ def attach():
     if mounted(): fail(f'{M} already mounted; unmount first (no concurrent access).')
     if state().get('vm_active'): fail('A VM lease is active; inspect process and use recover only after it exits.')
     if not WORK.is_file(): fail('Run init-work first.')
-    run(['sudo','anylinuxfs','mount','-t',cfg().get('ntfs_driver','ntfs3'),str(WORK)+'@s1',M]);
+    run(['sudo','anylinuxfs','mount','-t',cfg().get('ntfs_driver','ntfs3'),'--window','false',str(WORK)+'@s1',M]);
     if not mounted(): fail('Mount did not appear at expected path.')
     s=state(); s['mount_owned']=True; save(s)
     if not (M/'WINARM-WORK.ID').is_file(): fail('Missing WORK identity marker; refusing workspace writes. Unmount manually.')
     if (M/'WINARM-WORK.ID').read_text().strip()!='WINARM-WORK-V1': fail('Wrong WORK identity marker.')
 def detach():
     if not mounted(): return
-    run(['sync']); run(['sudo','anylinuxfs','unmount',M]);
+    run(['sync']); run(['sudo','anylinuxfs','unmount','--wait-for-vm=120',str(M)]);
     if mounted(): fail('WORK still mounted; refusing VM boot.')
     s=state(); s['mount_owned']=False; save(s)
 @contextlib.contextmanager
@@ -100,13 +101,14 @@ def vm(c,tag,with_work=True,disk=None,boot_pe=True,net=False):
         s=state(); s.pop('vm_active',None); s['last_vm_exit']=rc; save(s)
         if rc: fail(f'QEMU exited {rc}; inspect log.')
 def preflight(_):
-    commands=[['uname','-a'],['sw_vers'],['sysctl','-n','kern.hv_support'],['df','-h',ROOT],['brew','--prefix'],['qemu-system-aarch64','--version'],['qemu-system-aarch64','-accel','help'],['qemu-img','--version'],['wimlib-imagex','--version'],['anylinuxfs','--version'],['anylinuxfs','mount','--help'],['anylinuxfs','unmount','--help'],['mformat','-V']]
+    commands=[['uname','-a'],['sw_vers'],['sysctl','-n','kern.hv_support'],['df','-h',ROOT],['df','-h',R],['brew','--prefix'],['qemu-system-aarch64','--version'],['qemu-system-aarch64','-accel','help'],['qemu-img','--version'],['wimlib-imagex','--version'],['anylinuxfs','--version'],['anylinuxfs','mount','--help'],['anylinuxfs','unmount','--help'],['mformat','-V']]
     f=LOG/'preflight.log'
     for cmd in commands:
         try: run(cmd,check=False,log=f)
         except FileNotFoundError: print('Missing:',cmd[0]); f.open('a').write('Missing: '+cmd[0]+'\n')
     if CFG.exists():
-        c=cfg(); print('ISO:',iso(c)); print('Firmware:',firmware(c));
+        c=cfg(); print('ISO:',iso(c)); print('Firmware:',firmware(c)); print('Runtime:',R);
+        with f.open('a') as fp: fp.write(f'Runtime: {R}\nRuntime free GiB: {shutil.disk_usage(R).free/2**30:.1f}\n')
         with iso_mount(iso(c)) as vol:
             for n in ('sources/install.wim','sources/boot.wim'):
                 run(['wimlib-imagex','info',vol/n],check=False,log=f)
@@ -124,10 +126,23 @@ def copy_verified(src,dst):
     tmp=dst.with_name(dst.name+'.partial'); shutil.copyfile(src,tmp)
     if digest(tmp)!=sha: fail(f'Copy verification failed: {dst}')
     os.replace(tmp,dst); return sha
+def ssh_inputs(c):
+    folder=path(c.get('openssh_dir') or c['updates_dir'])
+    files=[folder/n for n in SSH_CABS]
+    missing=[str(f) for f in files if not f.is_file() or f.stat().st_size==0]
+    if missing: fail('Missing/empty OpenSSH UUP CABs: '+', '.join(missing))
+    return files
+
 def prepare(_):
-    c=cfg(); source=path(c['updates_dir']); wtools=path(c['wimlib_arm64_dir']); fod=path(c['fod_dir']) if c.get('fod_dir') else None
+    c=cfg(); source=path(c['updates_dir']); wtools=path(c['wimlib_arm64_dir'])
+    cabs=ssh_inputs(c)
+    if not (wtools/'wimlib-imagex.exe').is_file(): fail('Extract ARM64 wimlib ZIP; wimlib-imagex.exe must be directly in wimlib_arm64_dir')
+    if c['install_index']!=2: fail('This specific ISO requires install_index=2 (IoTEnterpriseS). Correct local.json before prepare.')
+    free=shutil.disk_usage(R).free/2**30; minimum=float(c.get('prepare_min_free_gib',60))
+    print(f'Runtime volume {R}: {free:.1f} GiB free; initial prepare threshold {minimum:.1f} GiB')
+    if free<minimum: fail('Insufficient host free space for initial build. Move runtime to a roomier APFS volume using WINARM_RUNTIME; threshold is an estimate, not a space guarantee.')
     with workspace() as w:
-        for n in ('inputs/os','inputs/prereq','inputs/dotnet','inputs/fod','inputs/drivers','tools/wimlib','guest','config','jobs','artifacts','scratch'): (w/n).mkdir(parents=True,exist_ok=True)
+        for n in ('inputs/os','inputs/prereq','inputs/dotnet','inputs/openssh','inputs/drivers','tools/wimlib','guest','config','jobs','artifacts','scratch'): (w/n).mkdir(parents=True,exist_ok=True)
         manifest={'created':now(),'files':{},'target_kb':c['target_kb']}
         with iso_mount(iso(c)) as vol:
             dest=w/'inputs/original.wim'
@@ -137,7 +152,7 @@ def prepare(_):
             if not dest.exists():
                 tmp=dest.with_name('original.partial.wim')
                 if tmp.exists(): fail('Partial original export exists; remove manually after checking')
-                run(['wimlib-imagex','export',vol/'sources/install.wim',str(c['install_index']),tmp,'--compress=none'])
+                run(['wimlib-imagex','export',vol/'sources/install.wim',str(c['install_index']),tmp,'--compress=lzx'])
                 run(['wimlib-imagex','verify',tmp]); tmp.rename(dest); atomic(source_marker,identity)
             run(['wimlib-imagex','info',dest],log=LOG/'prepare.log')
             manifest['files']['inputs/original.wim']=digest(dest)
@@ -153,12 +168,10 @@ def prepare(_):
         if not (wtools/'wimlib-imagex.exe').is_file(): fail('Extract ARM64 wimlib ZIP; wimlib-imagex.exe must be directly in wimlib_arm64_dir')
         for f in wtools.iterdir():
             if f.is_file(): copy_verified(f,w/'tools/wimlib'/f.name)
-        if fod:
-            if not fod.is_dir(): fail('fod_dir must be mounted/extracted ARM64 24H2 FoD repository directory')
-            # OpenSSH is a non-satellite FoD. Copy exact CAB and any matching SSH packages; don't copy arbitrary whole ISO.
-            files=[f for f in fod.rglob('*.cab') if 'openssh' in f.name.lower() and 'arm64' in f.name.lower()]
-            if not files: fail('No ARM64 OpenSSH CABs found in fod_dir')
-            for f in files: manifest['files']['inputs/fod/'+f.name]=copy_verified(f,w/'inputs/fod'/f.name)
+        for f in (w/'inputs/openssh').glob('*.cab'):
+            if f.name not in SSH_CABS: fail(f'Unexpected OpenSSH CAB {f}; archive before continuing.')
+        for f in cabs:
+            manifest['files']['inputs/openssh/'+f.name]=copy_verified(f,w/'inputs/openssh'/f.name)
         if c.get('drivers_dir'):
             d=path(c['drivers_dir']);
             if not d.is_dir(): fail('drivers_dir missing')
@@ -212,9 +225,11 @@ def stage(a):
         prereq=[f.name for f in (w/'inputs/prereq').glob('*.msu') if c.get('prereq_target_kb') and re.search('-'+re.escape(c['prereq_target_kb'])+'-arm64',f.name,re.I)]
         if a.stage=='service' and a.base=='original.wim' and c.get('prereq_target_kb') and len(prereq)!=1: fail('Prerequisite target MSU missing or ambiguous')
         if any(not re.fullmatch(r'[A-Za-z0-9_.-]+',x) for x in prereq): fail('Unsafe prerequisite filename')
-        request=f'@set "JOBID={tag}"\n@set "STAGE={a.stage}"\n@set "BASE={a.base}"\n@set "LCU={latest[0] if latest else ""}"\n@set "PREREQ={prereq[0] if prereq else ""}"\n'
+        ssh_method=c.get('openssh_install_method','package')
+        if ssh_method not in ('package','capability'): fail('openssh_install_method must be package or capability')
+        request=f'@set "JOBID={tag}"\n@set "STAGE={a.stage}"\n@set "BASE={a.base}"\n@set "LCU={latest[0] if latest else ""}"\n@set "PREREQ={prereq[0] if prereq else ""}"\n@set "SSH_METHOD={ssh_method}"\n'
         (w/'request.cmd').write_bytes(request.replace('\n','\r\n').encode('ascii'))
-        atomic(j/'request.json',{'job':tag,'stage':a.stage,'base':a.base,'created':now()})
+        atomic(j/'request.json',{'job':tag,'stage':a.stage,'base':a.base,'openssh_install_method':ssh_method,'created':now()})
         for f in (ROOT/'guest').iterdir():
             if f.is_file(): copy_verified(f,w/'guest'/f.name)
         for f in (ROOT/'config').glob('*.txt'): copy_verified(f,w/'config'/f.name)
@@ -308,7 +323,7 @@ def main():
     p1=sub.add_parser('backup'); p1.add_argument('directory'); p1.set_defaults(fn=backup)
     p1=sub.add_parser('plan'); p1.add_argument('--job'); p1.set_defaults(fn=plan)
     p1=sub.add_parser('recover'); p1.add_argument('--confirm',action='store_true'); p1.set_defaults(fn=recover)
-    a=ap.parse_args(); R.mkdir(exist_ok=True); LOG.mkdir(exist_ok=True)
+    a=ap.parse_args(); R.mkdir(parents=True,exist_ok=True); LOG.mkdir(exist_ok=True)
     # A crash leaves lock directory; inspect processes before removing it manually.
     try: LOCK.mkdir()
     except FileExistsError: fail(f'Host lock exists: {LOCK}. Inspect running processes; remove only if stale.')

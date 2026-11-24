@@ -18,6 +18,11 @@ try {
     'No detected pending CBS state'
   }
   Check 'SSH' { Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'; Get-Service sshd; Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue }
+  Check 'openssh-binary-versions' {
+    $sshd = Join-Path $env:WINDIR 'System32\OpenSSH\sshd.exe'
+    if (-not (Test-Path $sshd)) { throw 'Missing sshd.exe' }
+    Get-ChildItem (Split-Path $sshd) -Filter '*.exe' | ForEach-Object { [pscustomobject]@{ Name=$_.Name; FileVersion=$_.VersionInfo.FileVersion; ProductVersion=$_.VersionInfo.ProductVersion; SHA256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash } } | Format-Table -AutoSize
+  }
   Check 'services' { Get-Service wuauserv,UsoSvc,WaaSMedicSvc,WinDefend,WdNisSvc,edgeupdate,edgeupdatem,WSearch,TrustedInstaller -ErrorAction SilentlyContinue | Format-Table Name,Status,StartType }
   Check 'pruning-payload-evidence' {
     foreach ($p in @("$env:ProgramFiles\Windows Defender","${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe","$env:WINDIR\System32\wuaueng.dll","$env:WINDIR\System32\Recovery\Winre.wim")) { [pscustomobject]@{Path=$p;Exists=(Test-Path $p)} }

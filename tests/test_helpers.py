@@ -14,6 +14,13 @@ class Helpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp); src=root/('test_'+'0'*40+'.msu'); src.write_bytes(b'wrong')
             with self.assertRaises(RuntimeError): builder.copy_verified(src,root/'out.msu')
+    def test_ssh_inputs_exact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            for name in builder.SSH_CABS: (root/name).write_bytes(b'cab')
+            self.assertEqual([f.name for f in builder.ssh_inputs({'updates_dir':tmp})],list(builder.SSH_CABS))
+            (root/builder.SSH_CABS[0]).unlink()
+            with self.assertRaises(RuntimeError): builder.ssh_inputs({'updates_dir':tmp})
     def test_atomic(self):
         with tempfile.TemporaryDirectory() as tmp:
             f=pathlib.Path(tmp)/'state.json'; builder.atomic(f,{'status':'queued'}); builder.atomic(f,{'status':'done'})
