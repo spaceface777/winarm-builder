@@ -29,6 +29,9 @@ rem Confirm the same name resolution used by the later scripts.
 call :exec findstr /x /c:"WINARM-WORK-V1" "%WORK%\WINARM-WORK.ID" || goto failed
 if /i "%STAGE%"=="probe" goto probe
 if /i "%STAGE%"=="service" goto service
+if /i "%STAGE%"=="prune-prep" goto pruneprep
+if /i "%STAGE%"=="prune-extra" goto pruneextra
+if /i "%STAGE%"=="cleanup" goto cleanup
 if /i "%STAGE%"=="prune" goto prune
 if /i "%STAGE%"=="deploy" goto deploy
 if /i "%STAGE%"=="reference" goto reference
@@ -91,6 +94,76 @@ call :capture "%OFF%" "%ART%\vanilla-candidate.wim" || goto failed
 >"%WORK%\offline-source.txt" echo candidate
 >"%JOB%\next.txt" echo Candidate only. Check pending states, online scan and recovery/independent products before promotion.
 goto success
+:pruneprep
+call :note "Checking master WIM, promotion evidence, offline hive and source marker"
+if not exist "%ART%\vanilla-updated.wim" (call :note "Missing vanilla-updated.wim" & goto failed)
+if not exist "%ART%\master.json" (call :note "Missing master.json" & goto failed)
+if not exist "%OFF%\Windows\System32\config\SYSTEM" (call :note "Missing offline SYSTEM hive" & goto failed)
+if not exist "%WORK%\offline-source.txt" (call :note "Missing offline-source.txt" & goto failed)
+set "ORIGIN="
+set /p "ORIGIN="<"%WORK%\offline-source.txt"
+call :exec type "%WORK%\offline-source.txt" || goto failed
+if not "%ORIGIN%"=="master" (call :note "Offline source marker is not master" & goto failed)
+call :note "Master marker accepted; starting read-only inventory"
+call :inventory before || (call :note "Before inventory failed" & goto failed)
+findstr /i /c:"Install Pending" /c:"Uninstall Pending" "%JOB%\before-packages.txt" >nul
+if errorlevel 2 (call :note "Package pending-state check could not read inventory" & goto failed)
+if not errorlevel 1 (call :note "Pending package state detected" & goto failed)
+if exist "%OFF%\Windows\WinSxS\pending.xml" (call :note "pending.xml present" & goto failed)
+findstr /i /r /c:"EditionID *REG_SZ *IoTEnterpriseS *$" "%JOB%\before-version.txt" >nul || (call :note "Offline edition check failed" & goto failed)
+call :sshstate before-ssh || (call :note "OpenSSH inventory failed" & goto failed)
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\before-ssh.txt" >nul || (call :note "OpenSSH not installed" & goto failed)
+call :deepinventory before || (call :note "Deep inventory failed" & goto failed)
+call :note "Preflight complete; beginning supported removals"
+>"%WORK%\offline-source.txt" echo prune-prep-in-progress
+>"%JOB%\checkpoint.txt" echo preflight-complete
+for /f "usebackq eol=# delims=" %%P in ("%WORK%\config\prep-capabilities.txt") do (
+  call :prepcap "%%P" || goto failed
+)
+for /f "usebackq eol=# delims=" %%P in ("%WORK%\config\prep-features.txt") do (
+  call :prepfeature "%%P" || goto failed
+)
+for /f "usebackq eol=# delims=" %%P in ("%WORK%\config\remove-iot.txt") do (
+  call :prepiot "%%P" || goto failed
+)
+call :inventory after || goto failed
+call :deepinventory after || goto failed
+call :sshstate after-ssh || goto failed
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\after-ssh.txt" >nul || goto failed
+>"%WORK%\offline-source.txt" echo prune-prep-complete
+>>"%JOB%\checkpoint.txt" echo supported-removal-pass-complete
+>"%JOB%\next.txt" echo Review removal results and pending state. No cleanup, WIM capture, or deploy yet.
+goto success
+:prepcap
+call :exec dism %DOP% /Image:"%OFF%" /Get-CapabilityInfo /CapabilityName:"%~1" || exit /b 1
+findstr /i /r /c:"^ *State *: *Not Present *$" "%JOB%\last.txt" >nul && exit /b 0
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\last.txt" >nul || exit /b 1
+>>"%JOB%\checkpoint.txt" echo START capability %~1
+call :exec dism %DOP% /Image:"%OFF%" /Remove-Capability /CapabilityName:"%~1" || exit /b 1
+>>"%JOB%\checkpoint.txt" echo DONE capability %~1
+exit /b 0
+:prepfeature
+call :exec dism %DOP% /Image:"%OFF%" /Get-FeatureInfo /FeatureName:"%~1" || exit /b 1
+findstr /i /c:"State : Disabled with Payload Removed" "%JOB%\last.txt" >nul && exit /b 0
+>>"%JOB%\checkpoint.txt" echo START feature %~1
+call :exec dism %DOP% /Image:"%OFF%" /Disable-Feature /FeatureName:"%~1" /Remove || exit /b 1
+>>"%JOB%\checkpoint.txt" echo DONE feature %~1
+exit /b 0
+:prepiot
+call :exec dism %DOP% /Image:"%OFF%" /Get-FeatureInfo /FeatureName:"%~1" /PackageName:@Package || exit /b 1
+findstr /i /c:"State : Disabled with Payload Removed" "%JOB%\last.txt" >nul && exit /b 0
+>>"%JOB%\checkpoint.txt" echo START iot %~1
+call :exec dism %DOP% /Image:"%OFF%" /Disable-Feature /FeatureName:"%~1" /PackageName:@Package || exit /b 1
+>>"%JOB%\checkpoint.txt" echo DONE iot %~1
+exit /b 0
+:deepinventory
+dir /b "%OFF%\Windows\servicing\Packages\*.mum" >"%JOB%\%~1-mums.txt" 2>&1 || exit /b 1
+dir /b "%OFF%\Windows\WinSxS\Manifests\*.manifest" >"%JOB%\%~1-manifests.txt" 2>&1 || exit /b 1
+dir /a "%OFF%\Program Files" >"%JOB%\%~1-program-files.txt" 2>&1
+dir /a "%OFF%\Program Files (x86)" >>"%JOB%\%~1-program-files.txt" 2>&1
+dir /a "%OFF%\Windows\SystemApps" >"%JOB%\%~1-systemapps.txt" 2>&1
+dir /a "%OFF%\Windows\System32\Tasks\Microsoft\Windows" >"%JOB%\%~1-taskdirs.txt" 2>&1
+exit /b 0
 :prune
 if not exist "%ART%\vanilla-updated.wim" goto failed
 if exist "%ART%\pruned.wim" (echo Existing pruned WIM. Archive manually. & goto failed)
@@ -109,6 +182,47 @@ call :exec call "%WORK%\guest\prune.cmd" || goto failed
 call :inventory after || goto failed
 call :capture "%OFF%" "%ART%\pruned.wim" || goto failed
 >"%JOB%\next.txt" echo Baseline derivative, NOT certified fully stripped. Review payload and emulation tests before release.
+goto success
+:pruneextra
+if not exist "%ART%\vanilla-updated.wim" (call :note "Missing master WIM" & goto failed)
+if not exist "%ART%\master.json" (call :note "Missing master evidence" & goto failed)
+if not exist "%OFF%\Windows\System32\config\SYSTEM" (call :note "Missing offline SYSTEM hive" & goto failed)
+if not exist "%WORK%\offline-source.txt" (call :note "Missing source marker" & goto failed)
+set "ORIGIN="
+set /p "ORIGIN="<"%WORK%\offline-source.txt"
+if "%RESUME_EXTRA%"=="1" (
+  if not "%ORIGIN%"=="prune-extra-in-progress" (call :note "Expected in-progress resume marker" & goto failed)
+) else (
+  if not "%ORIGIN%"=="prune-prep-complete" (call :note "Expected prune-prep-complete" & goto failed)
+)
+if not exist "%WORK%\inputs\netkvm\netkvm.inf" (call :note "Missing NetKVM input" & goto failed)
+call :inventory before || goto failed
+findstr /i /r /c:"EditionID *REG_SZ *IoTEnterpriseS *$" "%JOB%\before-version.txt" >nul || (call :note "Wrong edition" & goto failed)
+findstr /i /c:"Install Pending" /c:"Uninstall Pending" "%JOB%\before-packages.txt" >nul
+if errorlevel 2 goto failed
+if not errorlevel 1 (call :note "Pending package state" & goto failed)
+if exist "%OFF%\Windows\WinSxS\pending.xml" (call :note "pending.xml present" & goto failed)
+call :sshstate before-ssh || goto failed
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\before-ssh.txt" >nul || goto failed
+>"%WORK%\offline-source.txt" echo prune-extra-in-progress
+>"%JOB%\checkpoint.txt" echo preflight-complete
+call :fixedpoint || goto failed
+>>"%JOB%\checkpoint.txt" echo START netkvm
+call :exec dism %DOP% /Image:"%OFF%" /Add-Driver /Driver:"%WORK%\inputs\netkvm\netkvm.inf" || goto failed
+>>"%JOB%\checkpoint.txt" echo DONE netkvm
+if exist "%JOB%\reboot-required.txt" (call :note "Reboot requested; stop for review" & goto failed)
+call :inventory after || goto failed
+call :deepinventory after || goto failed
+call :sshstate after-ssh || goto failed
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\after-ssh.txt" >nul || goto failed
+findstr /i /c:"netkvm.inf" "%JOB%\after-drivers.txt" >nul || (call :note "NetKVM missing from driver inventory" & goto failed)
+findstr /i /c:"Install Pending" /c:"Uninstall Pending" "%JOB%\after-packages.txt" >nul
+if errorlevel 2 goto failed
+if not errorlevel 1 (call :note "Pending package state; review before next pass" & goto failed)
+if exist "%OFF%\Windows\WinSxS\pending.xml" (call :note "pending.xml present" & goto failed)
+>"%WORK%\offline-source.txt" echo prune-extra-complete
+>>"%JOB%\checkpoint.txt" echo extra-pass-complete
+>"%JOB%\next.txt" echo Collect component-report; no resetbase, capture or deployment yet.
 goto success
 :reference
 set "SOURCE=%ART%\vanilla-candidate.wim"
@@ -189,6 +303,10 @@ exit /b 0
 >>"%JOB%\console.log" echo FAILED %date% %time%
 echo FAILED. Logs: %JOB%\console.log and last.txt. Shut down and collect.
 exit /b 1
+:note
+echo %~1
+>>"%JOB%\console.log" echo [%date% %time%] %~1
+exit /b 0
 :exec
 >>"%JOB%\console.log" echo [%date% %time%] %*
 echo [%time%] %*
@@ -199,6 +317,113 @@ type "%JOB%\last.txt"
 >>"%JOB%\console.log" echo RC=%RC%
 if "%RC%"=="3010" (>>"%JOB%\reboot-required.txt" echo %* & exit /b 0)
 exit /b %RC%
+:fixedpoint
+set "FP_PASS=0"
+set "FP_INDEX=0"
+if not exist "%WORK%\config\extra-capabilities.txt" exit /b 1
+if not exist "%WORK%\config\extra-features.txt" exit /b 1
+>"%JOB%\removal-permanent.txt" type nul
+>"%JOB%\removal-attempts.txt" type nul
+if "%RESUME_EXTRA%"=="1" (
+  >>"%JOB%\removal-permanent.txt" echo capability Microsoft.Windows.Sense.Client~~~~
+  >>"%JOB%\removal-attempts.txt" echo Prior job proved permanent Sense rejection; retained.
+)
+:fppass
+set /a FP_PASS+=1 >nul
+if %FP_PASS% GTR 32 (call :note "Fixed-point pass limit exceeded" & exit /b 1)
+set "FP_CHANGED=0"
+>"%JOB%\removal-pass-%FP_PASS%.txt" echo Pass %FP_PASS%
+call :note "Starting removal pass %FP_PASS%"
+for /f "usebackq eol=# delims=" %%P in ("%WORK%\config\extra-capabilities.txt") do (
+  call :fpitem capability "%%P" || exit /b 1
+)
+for /f "usebackq eol=# delims=" %%P in ("%WORK%\config\extra-features.txt") do (
+  call :fpitem feature "%%P" || exit /b 1
+)
+rem A successful removal may still require online finalization.
+if exist "%JOB%\reboot-required.txt" (call :note "Removal requested reboot; stop for review" & exit /b 1)
+if exist "%OFF%\Windows\WinSxS\pending.xml" (call :note "pending.xml present" & exit /b 1)
+call :exec dism %DOP% /Image:"%OFF%" /Get-Packages /Format:Table || exit /b 1
+findstr /i /c:"Install Pending" /c:"Uninstall Pending" "%JOB%\last.txt" >nul
+if errorlevel 2 exit /b 1
+if not errorlevel 1 (call :note "Pending package state detected" & exit /b 1)
+call :exec dism %DOP% /Image:"%OFF%" /Cleanup-Image /CheckHealth || exit /b 1
+findstr /i /c:"No component store corruption detected." "%JOB%\last.txt" >nul || exit /b 1
+>>"%JOB%\removal-pass-%FP_PASS%.txt" echo Observed state changes: %FP_CHANGED%
+if not "%FP_CHANGED%"=="0" goto fppass
+>>"%JOB%\checkpoint.txt" echo fixed-point-reached pass %FP_PASS%
+call :note "Fixed point reached; retained and unverified items are listed in removal-pass-%FP_PASS%.txt"
+exit /b 0
+
+:fpitem
+set /a FP_INDEX+=1 >nul
+call :fpquery %1 "%~2" || exit /b 1
+set "FP_BEFORE=%FP_STATE%"
+findstr /i /x /l /c:"%~1 %~2" "%JOB%\removal-permanent.txt" >nul
+if errorlevel 2 exit /b 1
+if not errorlevel 1 (
+  call :fplog %1 "%~2" blocked-permanent %FP_STATE%
+  exit /b 0
+)
+if "%FP_STATE%"=="absent" (
+  call :fplog %1 "%~2" already-absent %FP_STATE%
+  exit /b 0
+)
+set "FP_LOG=%JOB%\remove-%FP_INDEX%.log"
+if /i "%~1"=="capability" (
+  call :exec dism /English /ScratchDir:"%TEMP%" /LogPath:"%FP_LOG%" /Image:"%OFF%" /Remove-Capability /CapabilityName:"%~2"
+) else (
+  call :exec dism /English /ScratchDir:"%TEMP%" /LogPath:"%FP_LOG%" /Image:"%OFF%" /Disable-Feature /FeatureName:"%~2" /Remove
+)
+set "FP_RC=%RC%"
+copy /y "%JOB%\last.txt" "%JOB%\remove-%FP_INDEX%-stdout.txt" >nul || exit /b 1
+if "%FP_RC%"=="3010" (call :note "Reboot required during removal" & exit /b 1)
+if exist "%OFF%\Windows\WinSxS\pending.xml" (call :note "pending.xml appeared during removal" & exit /b 1)
+if not "%FP_RC%"=="0" if not "%FP_RC%"=="-2146498523" (call :note "Unexpected removal failure: %FP_RC%" & exit /b 1)
+call :fpquery %1 "%~2" || exit /b 1
+if not "%FP_RC%"=="0" goto fpblocked
+if "%FP_STATE%"=="present" (call :note "Removal returned success but component remains enabled/installed" & exit /b 1)
+if not "%FP_BEFORE%"=="%FP_STATE%" set /a FP_CHANGED+=1 >nul
+if "%FP_STATE%"=="absent" (
+  call :fplog %1 "%~2" verified-absent %FP_STATE%
+  exit /b 0
+)
+call :fplog %1 "%~2" disabled-payload-unverified %FP_STATE%
+exit /b 0
+
+:fpblocked
+if not "%FP_BEFORE%"=="%FP_STATE%" (call :note "Rejected removal changed component state; stop for review" & exit /b 1)
+if not exist "%FP_LOG%" exit /b 1
+findstr /i /l /c:"Permanent package cannot be uninstalled:" "%FP_LOG%" >nul
+if errorlevel 2 exit /b 1
+if not errorlevel 1 (
+  >>"%JOB%\removal-permanent.txt" echo %~1 %~2
+  call :fplog %1 "%~2" blocked-permanent %FP_STATE%
+  exit /b 0
+)
+call :fplog %1 "%~2" deferred-0x800f0825 %FP_STATE%
+exit /b 0
+
+:fpquery
+set "FP_STATE="
+if /i "%~1"=="capability" (
+  call :exec dism %DOP% /Image:"%OFF%" /Get-CapabilityInfo /CapabilityName:"%~2" || exit /b 1
+  findstr /i /r /c:"^ *State *: *Not Present *$" "%JOB%\last.txt" >nul && set "FP_STATE=absent"
+  findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\last.txt" >nul && set "FP_STATE=present"
+) else (
+  call :exec dism %DOP% /Image:"%OFF%" /Get-FeatureInfo /FeatureName:"%~2" || exit /b 1
+  findstr /i /r /c:"^ *State *: *Disabled with Payload Removed *$" "%JOB%\last.txt" >nul && set "FP_STATE=absent"
+  findstr /i /r /c:"^ *State *: *Disabled *$" "%JOB%\last.txt" >nul && set "FP_STATE=disabled"
+  findstr /i /r /c:"^ *State *: *Enabled *$" "%JOB%\last.txt" >nul && set "FP_STATE=present"
+)
+if not defined FP_STATE (call :note "Unknown or pending component state" & exit /b 1)
+exit /b 0
+
+:fplog
+>>"%JOB%\removal-attempts.txt" echo Pass %FP_PASS% %~1 %~2 %~3 state=%~4
+>>"%JOB%\removal-pass-%FP_PASS%.txt" echo %~1 %~2 %~3 state=%~4
+>>"%JOB%\checkpoint.txt" echo Pass %FP_PASS% %~1 %~2 %~3
+exit /b 0
 :sshstate
 call :exec dism %DOP% /Image:"%OFF%" /Get-CapabilityInfo /CapabilityName:OpenSSH.Server~~~~0.0.1.0 || exit /b 1
 copy /y "%JOB%\last.txt" "%JOB%\%~1.txt" >nul || exit /b 1
@@ -266,3 +491,52 @@ exit /b 0
 >>"%JOB%\disks.script" echo list volume
 call :exec diskpart /s "%JOB%\disks.script"
 exit /b %errorlevel%
+
+:cleanup
+call :note "Cleanup existing derivative only; master WIM untouched"
+if not exist "%ART%\vanilla-updated.wim" (call :note "Missing master WIM" & goto failed)
+if not exist "%ART%\master.json" (call :note "Missing master evidence" & goto failed)
+if not exist "%OFF%\Windows\System32\config\SYSTEM" (call :note "Missing offline SYSTEM hive" & goto failed)
+if not exist "%WORK%\offline-source.txt" (call :note "Missing source marker" & goto failed)
+set "ORIGIN="
+set /p "ORIGIN="<"%WORK%\offline-source.txt"
+if not "%ORIGIN%"=="prune-extra-complete" (call :note "Wrong source marker for cleanup" & goto failed)
+call :inventory before || goto failed
+call :cleanupverify before || goto failed
+call :exec dism %DOP% /Image:"%OFF%" /Cleanup-Image /AnalyzeComponentStore || goto failed
+copy /y "%JOB%\last.txt" "%JOB%\before-store.txt" >nul || goto failed
+if exist "%JOB%\reboot-required.txt" goto failed
+>"%WORK%\offline-source.txt" echo cleanup-in-progress
+>"%JOB%\checkpoint.txt" echo cleanup-preflight-complete
+call :note "Starting component cleanup with ResetBase on derivative"
+call :exec dism %DOP% /Image:"%OFF%" /Cleanup-Image /StartComponentCleanup /ResetBase || goto failed
+copy /y "%JOB%\last.txt" "%JOB%\cleanup-result.txt" >nul || goto failed
+>>"%JOB%\checkpoint.txt" echo cleanup-command-complete
+if exist "%JOB%\reboot-required.txt" (call :note "Cleanup requires reboot; stop for review" & goto failed)
+call :inventory after || goto failed
+call :cleanupverify after || goto failed
+call :exec dism %DOP% /Image:"%OFF%" /Cleanup-Image /ScanHealth || goto failed
+copy /y "%JOB%\last.txt" "%JOB%\after-scanhealth.txt" >nul || goto failed
+findstr /i /c:"No component store corruption detected." "%JOB%\after-scanhealth.txt" >nul || goto failed
+call :exec dism %DOP% /Image:"%OFF%" /Cleanup-Image /AnalyzeComponentStore || goto failed
+copy /y "%JOB%\last.txt" "%JOB%\after-store.txt" >nul || goto failed
+if exist "%JOB%\reboot-required.txt" goto failed
+if exist "%OFF%\Windows\WinSxS\pending.xml" goto failed
+>"%WORK%\offline-source.txt" echo cleanup-complete
+>>"%JOB%\checkpoint.txt" echo cleanup-complete
+>"%JOB%\next.txt" echo Review before and after store reports. No capture or target deployment.
+goto success
+
+:cleanupverify
+findstr /i /r /c:"EditionID *REG_SZ *IoTEnterpriseS *$" "%JOB%\%~1-version.txt" >nul || (call :note "Wrong edition" & exit /b 1)
+findstr /i /c:"Install Pending" /c:"Uninstall Pending" "%JOB%\%~1-Packages.txt" >nul
+if errorlevel 2 exit /b 1
+if not errorlevel 1 (call :note "Pending package state" & exit /b 1)
+if exist "%OFF%\Windows\WinSxS\pending.xml" (call :note "pending.xml present" & exit /b 1)
+call :exec dism %DOP% /Image:"%OFF%" /Cleanup-Image /CheckHealth || exit /b 1
+findstr /i /c:"No component store corruption detected." "%JOB%\last.txt" >nul || exit /b 1
+call :sshstate %~1-ssh || exit /b 1
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\%~1-ssh.txt" >nul || exit /b 1
+if not exist "%OFF%\Windows\System32\OpenSSH\sshd.exe" exit /b 1
+findstr /i /c:"netkvm.inf" "%JOB%\%~1-drivers.txt" >nul || exit /b 1
+exit /b 0

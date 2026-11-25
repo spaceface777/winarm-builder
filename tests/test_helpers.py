@@ -93,4 +93,139 @@ class Helpers(unittest.TestCase):
         self.assertLess(service.index('goto resumessh'),service.index('/Apply-Image'))
         self.assertNotIn('/Apply-Image',service.split(':resumessh\n',1)[1])
         self.assertIn('pre-lcu-ssh-verified',service)
+    def test_prune_prep_no_apply_capture_or_cleanup(self):
+        script=(pathlib.Path(__file__).resolve().parents[1]/'guest/run.cmd').read_text()
+        section=script.split(':pruneprep\n',1)[1].split(':prune\n',1)[0]
+        for forbidden in ('/Apply-Image','call :fresh','call :capture','/ResetBase'):
+            self.assertNotIn(forbidden,section)
+        self.assertIn('prune-prep-in-progress',section)
+        self.assertIn('prune-prep-complete',section)
+        self.assertIn('call :deepinventory before',section)
+        self.assertIn('prune-prep',builder.STAGES)
+    def test_master_marker_normalization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker=pathlib.Path(tmp)/'offline-source.txt'
+            for raw in (b'master', b'master\n', b'master\r\n'):
+                marker.write_bytes(raw)
+                self.assertEqual(builder.normalize_master_marker(marker),raw)
+                self.assertEqual(marker.read_bytes(),b'master\r\n')
+            for raw in (b'candidate\n',b'prune-prep-in-progress\r\n',b'master\nother\n'):
+                marker.write_bytes(raw)
+                with self.assertRaises(RuntimeError): builder.normalize_master_marker(marker)
+                self.assertEqual(marker.read_bytes(),raw)
+    def test_prune_preflight_has_explicit_marker_diagnostics(self):
+        script=(pathlib.Path(__file__).resolve().parents[1]/'guest/run.cmd').read_text()
+        section=script.split(':pruneprep\n',1)[1].split(':prepcap\n',1)[0]
+        self.assertIn('set /p "ORIGIN="',section)
+        self.assertIn('Offline source marker is not master',section)
+        self.assertIn('Master marker accepted',section)
+        self.assertLess(section.index('Preflight complete'),section.index('echo prune-prep-in-progress'))
+    def test_extra_stage_reuses_tree(self):
+        script=(pathlib.Path(__file__).resolve().parents[1]/'guest/run.cmd').read_text()
+        section=script.split(':pruneextra\n',1)[1].split(':reference\n',1)[0]
+        for forbidden in ('/Apply-Image','call :fresh','call :capture','/ResetBase','/ForceUnsigned'):
+            self.assertNotIn(forbidden,section)
+        self.assertIn('prune-prep-complete',section)
+        self.assertIn('prune-extra-in-progress',section)
+        self.assertIn('prune-extra-complete',section)
+        self.assertIn('prune-extra',builder.STAGES)
+    def test_netkvm_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            src=root/'driver'; src.mkdir()
+            w=root/'work'; w.mkdir()
+            for name in ('netkvm.inf','netkvm.sys','netkvm.cat'):
+                (src/name).write_bytes(name.encode())
+            hashes=builder.stage_netkvm(w,{'netkvm_dir':str(src)})
+            self.assertEqual(len(hashes),3)
+            self.assertTrue((w/'inputs/netkvm/netkvm.inf').is_file())
+            (src/'extra.inf').touch()
+            with self.assertRaises(RuntimeError): builder.stage_netkvm(w,{'netkvm_dir':str(src)})
+    def test_extra_resume_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w=pathlib.Path(tmp); job='prune-extra-abc'; d=w/'jobs'/job; d.mkdir(parents=True)
+            (d/'checkpoint.txt').write_text('preflight-complete\nSTART capability Microsoft.Windows.Sense.Client~~~~\n')
+            (d/'status.txt').write_text('failed\n')
+            (d/'last.txt').write_text('Error: 0x800f0825\n')
+            trace=d/'dism.log'
+            trace.write_text('CBS Permanent package cannot be uninstalled: Microsoft-Windows-SenseClient-FoD-Package~31bf3856ad364e35~arm64~~10.0.26100.9974: 800f0825\n')
+            st={'jobs':[{'id':job,'stage':'prune-extra','status':'failed'}]}
+            self.assertEqual(builder.check_extra_resume(w,st),job)
+            trace.write_text('Dependency failure: 800f0825\n')
+            with self.assertRaises(RuntimeError): builder.check_extra_resume(w,st)
+    def test_fixedpoint_static_guards(self):
+        script=(pathlib.Path(__file__).resolve().parents[1]/'guest/run.cmd').read_text()
+        loop=script.split('\n:fixedpoint\n',1)[1].split(':sshstate\n',1)[0]
+        self.assertIn('if %FP_PASS% GTR 32',loop)
+        self.assertIn('if not "%FP_CHANGED%"=="0" goto fppass',loop)
+        self.assertIn('blocked-permanent',loop)
+        self.assertIn('disabled-payload-unverified',loop)
+        self.assertIn('Unexpected removal failure',loop)
+        self.assertIn('Pending package state detected',loop)
+        self.assertIn('if not "%FP_BEFORE%"=="%FP_STATE%" set /a FP_CHANGED+=1',loop)
+        for forbidden in ('/Apply-Image','call :capture','/ResetBase'):
+            self.assertNotIn(forbidden,loop)
+    def test_cleanup_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w=pathlib.Path(tmp)
+            marker=w/'offline-source.txt'
+            marker.write_bytes(b'prune-extra-complete\r\n')
+            for rel in ('artifacts/vanilla-updated.wim','artifacts/master.json','offline/Windows/System32/config/SYSTEM'):
+                f=w/rel; f.parent.mkdir(parents=True,exist_ok=True); f.touch()
+            d=w/'jobs'/'extra'; d.mkdir(parents=True)
+            (d/'status.txt').write_text('success\n')
+            (d/'checkpoint.txt').write_text('extra-pass-complete\n')
+            s={'jobs':[{'id':'extra','stage':'prune-extra','status':'success'}]}
+            self.assertEqual(builder.check_cleanup_ready(w,s),'extra')
+            marker.write_text('cleanup-in-progress')
+            with self.assertRaises(RuntimeError): builder.check_cleanup_ready(w,s)
+            marker.write_text('prune-extra-complete')
+            (d/'status.txt').write_text('failed')
+            with self.assertRaises(RuntimeError): builder.check_cleanup_ready(w,s)
+    def test_cleanup_static(self):
+        script=(pathlib.Path(__file__).resolve().parents[1]/'guest/run.cmd').read_text()
+        section=script.split('\n:cleanup\n',1)[1]
+        self.assertLess(section.index('echo cleanup-in-progress'),section.index('/StartComponentCleanup /ResetBase'))
+        self.assertLess(section.index('/ScanHealth'),section.index('echo cleanup-complete'))
+        self.assertIn('before-store.txt',section)
+        self.assertIn('after-store.txt',section)
+        for forbidden in ('/Apply-Image','call :capture','call :fresh'):
+            self.assertNotIn(forbidden,section)
+        self.assertIn('cleanup',builder.STAGES)
+    def test_instance_unattend(self):
+        import xml.etree.ElementTree as ET
+        secret='Aa9-'+('x'*32)
+        xml=builder.unattend(secret)
+        root=ET.fromstring(xml)
+        ns={'u':'urn:schemas-microsoft-com:unattend'}
+        self.assertEqual(root.find('.//u:LocalAccount/u:Name',ns).text,'dev')
+        self.assertEqual(root.find('.//u:LocalAccount/u:Password/u:Value',ns).text,secret)
+        self.assertNotIn('AutoLogon',xml)
+        self.assertNotIn('WINARM_GENERATED_PASSWORD',xml)
+        with self.assertRaises(RuntimeError): builder.unattend('unsafe <password>')
+    def test_instance_name(self):
+        self.assertEqual(builder.instance_name('runtime01'),'runtime01')
+        for n in ('../target','a/b','', 'a'*65):
+            with self.assertRaises(RuntimeError): builder.instance_name(n)
+    def test_public_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f=pathlib.Path(tmp)/'k.pub'
+            f.write_text('ssh-ed25519 YWJj test\n')
+            self.assertEqual(builder.public_key_file({},str(f)),'ssh-ed25519 YWJj test')
+            f.write_text('-----BEGIN OPENSSH PRIVATE KEY-----')
+            with self.assertRaises(RuntimeError): builder.public_key_file({},str(f))
+    def test_provisioning_files_ascii(self):
+        for n in ('specialize.cmd','specialize.ps1','finish.ps1'):
+            (builder.ROOT/'guest'/n).read_text().encode('ascii')
+    def test_finish_runtime_guards(self):
+        script=(builder.ROOT/'guest/finish.ps1').read_text()
+        for name in ('WSearch','Spooler','DiagTrack','CDPSvc','wuauserv'):
+            self.assertIn("'"+name+"'",script)
+        self.assertIn('if ($cs.AutomaticManagedPagefile -or $active.Count)',script)
+        self.assertIn('if (-not $KeepEdge)',script)
+        self.assertIn('$proc.ExitCode -notin @(0,19)',script)
+        self.assertIn('Cannot establish WebView2 registration and executable',script)
+        self.assertIn('WebView2 registration or executable lost',script)
+        self.assertNotIn('--force-uninstall',script)
+        self.assertIn('commitLimitBytes=$mem.CommitLimit',script)
 if __name__=='__main__': unittest.main()

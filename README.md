@@ -1,6 +1,38 @@
-# WinARM image factory — v0.1.5 (integration draft)
+# WinARM image factory — v0.1.12 (integration draft)
 
 Build host: Apple Silicon macOS. Guest: Windows 11 IoT Enterprise LTSC 2024 ARM64. This is an experimental implementation for a disposable test-VM environment, **not a tested or fully stripped release**. No Windows binaries or proprietary inputs are bundled. Read each gate before proceeding. Never attach a physical disk to this builder. No `clean` is scripted. This repository assumes QEMU/HVF with NVMe storage; adapt only after we have evidence from your machine.
+
+## v0.1.12: runtime finalization
+
+The existing finish.ps1 now includes the five verified service changes, safe
+removal of an inactive stale pagefile, browser-only Edge uninstall using its
+registered arguments (exit 0 or 19 followed by verification), and commit-limit
+reporting. It checks WebView2 registration and executable before and after
+removing Edge. These checks are not a functional WebView2 test. Use -KeepEdge
+to opt out of browser uninstall, and -MeasureOnly for a non-configuring report.
+Run after OOBE, then reboot and run again if a pagefile was active. No offline
+registry writes or first-kernel-boot paging guarantees are introduced here.
+Existing instances do not automatically receive the updated script. It is
+staged on new clones by prepare-instance; no WIM or master changes are made.
+
+## v0.1.7: pruning preflight diagnostics
+
+Promotion writes a CRLF master marker; existing exact master markers are normalized before a prune-prep job. The guest reads the marker using CMD `set /p` and logs each preflight guard failure. No failed guard is bypassed. Retry a failed preflight with `python3 builder.py run prune-prep --approve` after clean shutdown; do not reset an in-progress marker. No new WIM extraction is required.
+
+## Integration checkpoint: staged pruning (v0.1.6)
+
+For an existing successful service run with a promoted master, execute
+`python3 builder.py run prune-prep --approve` and launch `c:\\r` in WinPE.
+The stage requires the existing offline tree with marker `master` and `master.json`.
+It will never reapply a WIM. It collects before/after MUM and WinSxS manifest names,
+removes eight explicitly selected capabilities, seven printing/search features and
+the six existing documented IoT removable features. It stops before ResetBase,
+raw filesystem pruning, service edits, WIM capture or deployment. Keep the
+canonical WIM and its independently verified backup. A failure after the first
+mutation leaves marker `prune-prep-in-progress`; do not run service or legacy
+prune to recover. Send diagnostics for a targeted resume. A successful pass
+sets marker `prune-prep-complete`; this is not a finished pruned image.
+The old `prune` stage is blocked while either marker exists.
 
 ## 0. Install tools and run preflight
 
@@ -249,3 +281,106 @@ Only target LCU/checkpoints as needed (initial June prerequisite is applied only
 - anylinuxfs: https://github.com/nohajc/anylinuxfs
 
 Host Python syntax and pure helper tests were run in Linux; no Mac/WinPE/Windows runtime was available. No WIM or Windows image has been built or verified. Important uncertainties: original PE DISM compatibility, QEMU boot/firmware + drivers, native ARM64 wimlib and LZX, exact CBS identities/IoT features, pending cleanup, independent update completeness, generalized capture and first boot. These are the purpose of staged diagnostics, not assumptions of success.
+
+### v0.1.8: second supported pruning pass
+After successful `prune-prep`, run `python3 builder.py run prune-extra --approve`.
+This stage uses the existing tree, removes the Sense capability and disables the
+default Defender definitions feature with `/Remove`, injects signed NetKVM from
+`netkvm_dir` (default: `updates_dir/netkvm`), and inventories the result. No
+capture, cleanup, or deployment occurs. It does not claim that Defender Antivirus
+or Windows Update has been fully removed. If the stage fails, preserve the
+in-progress marker and collect logs. Do not run legacy prune.
+Run `python3 builder.py component-report` after shutdown to collect package MUM
+files and selected component manifests into a separate ZIP in the runtime.
+This host operation reads ordinary metadata files only. It does not delete or
+modify the offline Windows tree. Review archive before sharing.
+
+
+### v0.1.9: bounded fixed-point capability/feature pass
+`python3 builder.py run prune-extra --approve` can resume the specific v0.1.8
+failure documented by a failed first Sense removal with explicit CBS permanence.
+It rechecks the existing offline image and never reapplies the WIM. The
+permanent Sense package is retained on that resume, not modified. Fresh runs
+record permanent rejections and skip them in later passes. The approved
+`extra-capabilities.txt` and `extra-features.txt` lists are queried each pass;
+a pass repeats only if a verified state transition occurred. A disabled feature
+without explicit payload-removed state is reported as unverified. Only the
+observed CBS cannot-uninstall code is deferred; unexpected errors, pending
+operations, reboot requests or detected corruption stop the job. Maximum 32
+passes; the final pass report distinguishes remaining blockers from removed
+items. IoT-specific package and AppX removal loops are not part of this revision.
+The stage then injects signed NetKVM as before, and performs inventory checks.
+No capture, cleanup or target deployment. Review `removal-pass-*.txt`,
+`removal-attempts.txt`, `removal-permanent.txt` and per-attempt DISM logs.
+A successful stage means the supported pass finished, not that every component
+was removed. Guest batch code still requires testing in ARM64 WinPE.
+
+### v0.1.10: component store cleanup
+After collecting a successful prune-extra job, run `python3 builder.py run cleanup --approve`.
+This uses the existing derivative only, measures the component store with
+AnalyzeComponentStore, runs StartComponentCleanup /ResetBase, then inventories
+the result, scans health and measures the store again. ResetBase prevents
+uninstalling the superseded update baseline; the canonical WIM remains untouched.
+The stage refuses unknown or interrupted source markers. If cleanup fails,
+collect reports, do not reset the marker or reapply the master automatically.
+No WIM capture or target writes. Review before-store.txt, after-store.txt,
+cleanup-result.txt, after-scanhealth.txt and checkpoint.txt. Guest behavior has
+not been tested on Windows. Physical removal of remaining protected components
+is not implemented here.
+
+### v0.1.11: provision an existing LZX baseline without redeployment
+
+This experimental stage uses the already verified, never-booted `runtime/target.raw`
+(or `$WINARM_RUNTIME/target.raw`), NOT an audit-mode instance. It clones the disk
+on APFS, attaches partition 3 via anylinuxfs, and writes only ordinary new setup
+files and an ARM64 answer file. The original target, WIMs, work disk, and cleanup
+state are untouched. A unique randomly generated temporary local password is
+stored in the clone and a mode-0600 host `.login.txt` file; do not share either.
+No private SSH key is copied, no automatic logon, and SSH permits public-key
+authentication for `dev` only. Host keys are generated during specialize.
+The clone is not a generalized golden image; do not clone it after first boot.
+
+```
+python3 builder.py prepare-instance --name runtime01 --key ~/.ssh/id_ed25519.pub
+python3 builder.py boot-target --network --name runtime01
+```
+
+Use a second host terminal, and use a separate host-key file for each instance:
+
+```
+ssh -o UserKnownHostsFile="$WINARM_RUNTIME/instances/runtime01.known_hosts" -p 2222 dev@127.0.0.1
+```
+
+Check the first-use fingerprint (logged in the guest `specialize.log`). Wait
+until Windows finishes OOBE (do not enter Audit Mode). The temporary console
+password is available in `$WINARM_RUNTIME/instances/runtime01.login.txt` if
+needed. The answer file may contain this password until Setup removes it; never
+share the raw clone or Setup logs without reviewing them. No password is in the
+WIM or regular builder diagnostic reports. Run from the SSH PowerShell session:
+
+```
+powershell -NoProfile -ep bypass -f C:\Windows\Setup\Scripts\WinArmRuntime\finish.ps1
+Restart-Computer -Force
+```
+
+If the QEMU process exits, boot the *same* named instance again. Reconnect and
+run `finish.ps1 -MeasureOnly` to verify that `activePagefiles` is empty,
+`automaticManagedPagefile`, `pagefile`, and `hiberfile` are false, and the two
+WinRE paths are absent. `finish.ps1` disables automatic pagefile management,
+removes pagefile settings, disables hibernation and disables WinRE via reagentc
+before attempting to delete its two known WIM paths. The pagefile may remain
+active until restart. It reports exact errors and disk/RAM metrics. The first
+specialize pass attempts the registry configuration early, but actual no-pagefile
+behavior is not assumed until verified after reboot. No cleanup of CBS InFlight
+or security/update/browser payloads is performed by this release. WebView2 and
+shared libraries remain untouched. Use `--ram-mb` on `boot-target` for a smaller
+budget after the first boot is verified; initially keep 6144 MiB.
+
+Shut down Windows normally, then `python3 builder.py instance-report --name
+runtime01`. This ZIP is allowlisted to provisioning logs and runtime JSON only.
+Do not include `.login.txt`, Panther logs, SSH private keys or instance images.
+If the first boot fails, preserve the clone and logs; the preboot baseline is
+unchanged. Use a fresh unique name for retries; incomplete clone preparations
+are refused by `boot-target`. No Windows guest execution of these changes was
+performed by the author. XML parsing and host-side unit tests are not a substitute
+for Windows Setup schema or runtime validation.

@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
 """Host orchestrator. Requires Python 3.10+, Apple Silicon macOS. No pip deps."""
-import argparse, contextlib, datetime as dt, hashlib, json, os, pathlib as p, plistlib, re, shlex, shutil, subprocess as sp, sys, uuid, zipfile
+import argparse, contextlib, secrets, base64, xml.etree.ElementTree as ET, datetime as dt, hashlib, json, os, pathlib as p, plistlib, re, shlex, shutil, subprocess as sp, sys, uuid, zipfile
 ROOT=p.Path(__file__).resolve().parent
 R=p.Path(os.environ.get('WINARM_RUNTIME',str(ROOT/'runtime'))).expanduser().resolve(); LOG=R/'logs'; M=p.Path('/Volumes/WINARM_WORK'); WORK=R/'work.raw'
 CFG=ROOT/'config'/'local.json'; STATE=R/'state.json'; LOCK=R/'lock'
 SSH_CABS=('OpenSSH-Server-Package.cab','OpenSSH-Server-Package-arm64.cab','OpenSSH-Server-Package-arm64_e5f44f05.cab')
 SSH_CANONICAL='OpenSSH-Server-Package~31bf3856ad364e35~arm64~~.cab'
-STAGES=('probe','service','prune','deploy','reference','reference-report','recapture')
+STAGES=('probe','service','prune-prep','prune-extra','cleanup','prune','deploy','reference','reference-report','recapture')
 
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 def fail(s): raise RuntimeError(s)
 def atomic(path,obj):
     tmp=path.with_suffix('.tmp'); tmp.write_text(json.dumps(obj,indent=2)+'\n'); os.replace(tmp,path)
+def normalize_master_marker(marker):
+    """Accept only a known master marker; normalize it for WinPE FINDSTR."""
+    raw=marker.read_bytes() if marker.is_file() else b''
+    if raw not in (b'master', b'master\n', b'master\r\n'):
+        fail(f'Unexpected offline-source marker: {raw[:120]!r}; refusing to change it')
+    if raw != b'master\r\n':
+        tmp=marker.with_suffix('.normalize.tmp')
+        tmp.write_bytes(b'master\r\n'); os.replace(tmp,marker)
+    return raw
 def cfg():
     if not CFG.exists(): fail('Copy config/local.example.json to config/local.json and edit it.')
     c=json.loads(CFG.read_text()); return c
@@ -82,6 +91,7 @@ def iso(c):
     return f
 def check_no_mount():
     if mounted(): fail('WORK mounted; unmount before starting QEMU.')
+    if any(' on /Volumes/WINARM_INSTANCE (' in line for line in out(['mount']).splitlines()): fail('Instance mounted; unmount before starting QEMU.')
     if state().get('vm_active'): fail('Existing VM lease; recover only after verifying no VM is running.')
     if state().get('mount_owned'): fail('Unreleased WORK mount lease; check anylinuxfs status and recover.')
     # anylinuxfs status is also logged; script cannot police external processes.
@@ -315,12 +325,101 @@ def is_arm64_pe(data):
     off=int.from_bytes(data[60:64],'little')
     return off+6<=len(data) and data[off:off+4]==b'PE\0\0' and int.from_bytes(data[off+4:off+6],'little') in (0xaa64,0xa64e)
 
+def stage_netkvm(w,c):
+    src=path(c.get('netkvm_dir') or str(path(c['updates_dir'])/'netkvm'))
+    if not src.is_dir(): fail(f'NetKVM folder missing: {src}; set netkvm_dir in config/local.json')
+    files={f.name.lower():f for f in src.iterdir() if f.is_file() and not f.name.startswith('.')}
+    for name in ('netkvm.inf','netkvm.sys','netkvm.cat'):
+        if name not in files: fail(f'Missing {name} in {src}')
+    # A dedicated input directory prevents injecting unrelated driver packages.
+    dst=w/'inputs/netkvm'
+    dst.mkdir(parents=True,exist_ok=True)
+    for name,f in sorted(files.items()):
+        if not re.fullmatch(r'[a-z0-9_.-]+',name): fail(f'Unexpected NetKVM filename: {f.name}')
+        if name.endswith('.inf') and name!='netkvm.inf': fail(f'Unexpected extra INF: {f.name}')
+    hashes={name:copy_verified(f,dst/name) for name,f in sorted(files.items())}
+    atomic(dst/'hashes.json',hashes)
+    return hashes
+
+def component_report(_):
+    """Read-only source inspection; no servicing or filesystem changes to the offline tree."""
+    dest=R/'component-metadata.zip'
+    tmp=dest.with_suffix('.partial.zip')
+    pattern=re.compile(r'defender|antimalware|edge|windowsupdate|updateclient|updateorchestr|usoclient|telemetry|xbox|gaming|sense|deliveryoptimization|usosvc|waasmedic|wuauserv',re.I)
+    with workspace() as w:
+        win=w/'offline/Windows'
+        if not (win/'System32/config/SYSTEM').is_file(): fail('Offline Windows tree missing')
+        folders=[(win/'servicing/Packages','*.mum',False),(win/'WinSxS/Manifests','*.manifest',True)]
+        counts={}
+        with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED) as archive:
+            for folder,glob,filtered in folders:
+                count=0
+                for f in sorted(folder.glob(glob)):
+                    if f.name.startswith('.') or (filtered and not pattern.search(f.name)): continue
+                    archive.write(f,f.relative_to(win))
+                    count+=1
+                counts[str(folder.relative_to(win))]=count
+                print(folder.name,count,flush=True)
+            # Explicit paths only; no traversal of reparse points or Windows hardlinks.
+            paths=['Program Files (x86)/Microsoft/Edge','Program Files (x86)/Microsoft/EdgeWebView',
+                   'Program Files (x86)/Microsoft/EdgeUpdate','Program Files/Windows Defender',
+                   'Program Files/Windows Defender Advanced Threat Protection',
+                   'ProgramData/Microsoft/Windows Defender','Windows/System32/Recovery/Winre.wim']
+            inventory={}
+            for rel in paths:
+                f=w/'offline'/rel
+                entry={'exists':f.exists()}
+                if f.is_file(): entry['bytes']=f.stat().st_size
+                if f.is_dir(): entry['children']=sorted(x.name for x in f.iterdir() if not x.name.startswith('.'))
+                inventory[rel]=entry
+            archive.writestr('paths.json',json.dumps(inventory,indent=2))
+            archive.writestr('counts.json',json.dumps(counts,indent=2))
+    os.replace(tmp,dest)
+    print('Component metadata:',dest)
+
+def check_extra_resume(w,s):
+    """Resume only the documented v0.1.8 failure before any removal completed."""
+    jobs=[j for j in s.get('jobs',[]) if j.get('stage')=='prune-extra']
+    if not jobs or jobs[-1].get('status')!='failed':
+        fail('No failed prune-extra job to resume; review state.')
+    job=jobs[-1]['id']
+    if not re.fullmatch(r'[A-Za-z0-9-]+',job): fail('Invalid prior job ID')
+    d=w/'jobs'/job
+    checkpoint=(d/'checkpoint.txt').read_text().splitlines()
+    if checkpoint!=['preflight-complete','START capability Microsoft.Windows.Sense.Client~~~~']:
+        fail('Unexpected prior pruning checkpoints; manual review required.')
+    if (d/'status.txt').read_text().strip()!='failed':
+        fail('Prior guest job not marked failed.')
+    if '0x800f0825' not in (d/'last.txt').read_text(errors='replace').lower():
+        fail('Unexpected prior error; manual review required.')
+    trace=(d/'dism.log').read_text(errors='replace')
+    if not re.search(r'Permanent package cannot be uninstalled: Microsoft-Windows-SenseClient-FoD-Package~[^\r\n]+: 800f0825',trace,re.I):
+        fail('No matching permanent Sense rejection in prior DISM trace.')
+    return job
+
+def check_cleanup_ready(w,s):
+    marker=w/'offline-source.txt'
+    if not marker.is_file() or marker.read_bytes() not in (b'prune-extra-complete', b'prune-extra-complete\n', b'prune-extra-complete\r\n'):
+        fail('Cleanup requires exact prune-extra-complete marker. Interrupted cleanup needs review; no automatic reset.')
+    for rel in ('artifacts/vanilla-updated.wim','artifacts/master.json','offline/Windows/System32/config/SYSTEM'):
+        if not (w/rel).is_file(): fail('Missing '+rel)
+    jobs=[j for j in s.get('jobs',[]) if j.get('stage')=='prune-extra']
+    if not jobs or jobs[-1].get('status')!='success': fail('Collect successful prune-extra job before cleanup.')
+    job=jobs[-1]['id']
+    d=w/'jobs'/job
+    if not (d/'status.txt').is_file() or (d/'status.txt').read_text().strip()!='success':
+        fail('Missing successful guest status')
+    if not (d/'checkpoint.txt').is_file() or 'extra-pass-complete' not in (d/'checkpoint.txt').read_text().splitlines():
+        fail('Missing completed extra-pass checkpoint')
+    return job
+
 def stage(a):
     c=cfg(); s=state(); tag=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+a.stage+'-'+uuid.uuid4().hex[:6]
-    if a.stage in ('prune','deploy') and not a.approve: fail('Explicit --approve required after reviewing previous inventory and pending servicing.')
+    if a.stage in ('prune-prep','prune-extra','cleanup','prune','deploy') and not a.approve: fail('Explicit --approve required after reviewing previous inventory and pending servicing.')
     if a.stage=='service' and a.base not in ('original.wim','vanilla-updated.wim'): fail('Invalid base')
     if a.resume_from_ssh and a.stage!='service': fail('--resume-from-ssh is only valid for service')
     disk=None
+    resume_extra=False
     if a.stage in ('deploy','reference'):
         disk=R/('target.raw' if a.stage=='deploy' else 'reference.raw')
         if disk.exists(): fail(f'{disk} exists; move it aside before creating a new blank disk.')
@@ -337,16 +436,40 @@ def stage(a):
         j=w/'jobs'/tag; j.mkdir()
         if a.stage=='service' and not (w/'inputs'/a.base).exists() and a.base=='original.wim': fail('Run prepare')
         if a.stage=='service' and a.base=='vanilla-updated.wim' and not (w/'artifacts'/a.base).exists(): fail('No promoted master')
-        required={'prune':'vanilla-updated.wim','deploy':'pruned.wim','reference':'vanilla-candidate.wim'}.get(a.stage)
+        required={'prune-prep':'vanilla-updated.wim','prune-extra':'vanilla-updated.wim','cleanup':'vanilla-updated.wim','prune':'vanilla-updated.wim','deploy':'pruned.wim','reference':'vanilla-candidate.wim'}.get(a.stage)
         if required and not (w/'artifacts'/required).is_file(): fail('Missing '+required)
+        if a.stage in ('prune-prep','prune'):
+            marker=w/'offline-source.txt'
+            origin=marker.read_text().strip() if marker.is_file() else ''
+            if a.stage=='prune-prep':
+                if origin!='master' or not (w/'offline/Windows/System32/config/SYSTEM').is_file():
+                    fail('prune-prep requires the existing promoted master tree (marker master); no automatic WIM reapply.')
+                if not (w/'artifacts/master.json').is_file(): fail('Master promotion evidence missing')
+                raw=normalize_master_marker(marker)
+                with (LOG/'prune-preflight.log').open('a') as f: f.write(f'{now()} {tag} master marker before normalization: {raw!r}; validated WIM, master.json and SYSTEM hive\n')
+            elif origin.startswith(('prune-prep','prune-extra','cleanup')):
+                fail('Staged pruning tree exists; do not run legacy prune or reapply master. Review prune-prep logs.')
+        if a.stage=='prune-extra':
+            marker=w/'offline-source.txt'
+            origin=marker.read_text().strip() if marker.is_file() else ''
+            if origin=='prune-extra-in-progress':
+                prior=check_extra_resume(w,s)
+                resume_extra=True
+            elif origin!='prune-prep-complete':
+                fail('prune-extra requires completed prep or a verified previous Sense rejection.')
+            if not (w/'artifacts/master.json').is_file() or not (w/'offline/Windows/System32/config/SYSTEM').is_file():
+                fail('Missing master evidence or offline SYSTEM hive')
+            stage_netkvm(w,c)
+        if a.stage=='cleanup':
+            prior=check_cleanup_ready(w,s)
         # job IDs and stage tokens are generated, not shell input.
         latest=selected.get(('os',c['target_kb'].lower()),'')
         prereq=selected.get(('prereq',c.get('prereq_target_kb','').lower()),'')
         # v0.1.4's package setting is migrated to the verified capability method.
         ssh_method='capability'
-        request=f'@set "JOBID={tag}"\n@set "STAGE={a.stage}"\n@set "BASE={a.base}"\n@set "LCU={latest}"\n@set "PREREQ={prereq}"\n@set "SSH_METHOD={ssh_method}"\n@set "RESUME_SSH={int(a.resume_from_ssh)}"\n'
+        request=f'@set "JOBID={tag}"\n@set "STAGE={a.stage}"\n@set "BASE={a.base}"\n@set "LCU={latest}"\n@set "PREREQ={prereq}"\n@set "SSH_METHOD={ssh_method}"\n@set "RESUME_SSH={int(a.resume_from_ssh)}"\n@set "RESUME_EXTRA={int(resume_extra)}"\n'
         (w/'request.cmd').write_bytes(request.replace('\n','\r\n').encode('ascii'))
-        atomic(j/'request.json',{'job':tag,'stage':a.stage,'base':a.base,'openssh_install_method':ssh_method,'resume_from_ssh':a.resume_from_ssh,'prior_job':prior,'created':now()})
+        atomic(j/'request.json',{'job':tag,'stage':a.stage,'base':a.base,'openssh_install_method':ssh_method,'resume_from_ssh':a.resume_from_ssh,'resume_extra':resume_extra,'prior_job':prior,'created':now()})
         for f in (ROOT/'guest').iterdir():
             if f.is_file(): copy_verified(f,w/'guest'/f.name)
         for f in (ROOT/'config').glob('*.txt'): copy_verified(f,w/'config'/f.name)
@@ -374,7 +497,7 @@ def promote(a):
         if dst.exists(): dst.rename(art/('vanilla-'+uuid.uuid4().hex[:8]+'.wim'))
         src.rename(dst); atomic(art/'master.json',{'sha256':sha,'approved_at':now(),'evidence':a.evidence})
         marker=w/'offline-source.txt'
-        if marker.exists() and marker.read_text().strip()=='candidate': marker.write_text('master\n')
+        if marker.exists() and marker.read_text().strip()=='candidate': marker.write_bytes(b'master\r\n')
     print('Master promoted; preserve an independent copy of this WIM.')
 def backup(a):
     dest=path(a.directory); dest.mkdir(parents=True,exist_ok=True)
@@ -401,8 +524,94 @@ def plan(a):
             for line in f.read_text(errors='replace').splitlines():
                 if pattern.search(line): print(line)
 
+def public_key_file(c, explicit=None):
+    if explicit or c.get('ssh_public_key'):
+        f=path(explicit or c['ssh_public_key'])
+    else:
+        candidates=[p.Path.home()/'.ssh'/n for n in ('id_ed25519.pub','id_ecdsa.pub','id_rsa.pub')]
+        f=next((x for x in candidates if x.is_file()),None)
+        if f is None: fail('Supply --key /path/to/public-key.pub (never a private key).')
+    if not f.is_file(): fail(f'Public key missing: {f}')
+    value=f.read_text().strip()
+    if not re.fullmatch(r'(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/=]+(?: [^\r\n]*)?',value): fail('Expected a single supported OpenSSH public key.')
+    try: base64.b64decode(value.split()[1],validate=True)
+    except ValueError: fail('Invalid public key encoding')
+    return value
+
+def instance_name(name):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',name): fail('Invalid instance name')
+    return name
+
+def unattend(password):
+    # Setup password only, unique per instance. Never embed it in a WIM or log.
+    if not re.fullmatch(r'[A-Za-z0-9_-]{20,128}',password): fail('Invalid generated password')
+    return (ROOT/'guest/unattend.xml').read_text().replace('WINARM_GENERATED_PASSWORD',password)
+
+@contextlib.contextmanager
+def instance_mount(disk,readonly):
+    check_no_mount()
+    m=p.Path('/Volumes/WINARM_INSTANCE')
+    if m.is_symlink() or (m.exists() and (not m.is_dir() or any(m.iterdir()))): fail('Unsafe or occupied instance mount point')
+    if any(f' on {m} (' in line for line in out(['mount']).splitlines()): fail('Instance volume already mounted')
+    log=LOG/'instance-mount.log'
+    run(['sudo','mkdir','-p',m],log=log)
+    args=['sudo','anylinuxfs','mount','-t',cfg().get('ntfs_driver','ntfs3'),'--window','false']
+    if readonly: args+=['-o','ro']
+    run(args+[str(disk)+'@s3',m],log=log)
+    try:
+        if not any(f' on {m} (' in line for line in out(['mount']).splitlines()): fail('Instance mount not visible')
+        if (m/'WINARM-WORK.ID').exists() or not (m/'Windows/System32/config/SYSTEM').is_file(): fail('Unexpected instance partition')
+        yield m
+    finally:
+        run(['sync'],log=log)
+        run(['sudo','anylinuxfs','unmount','--wait-for-vm=120',m],log=log)
+        if any(f' on {m} (' in line for line in out(['mount']).splitlines()): fail('Instance still mounted')
+
+def prepare_instance(a):
+    name=instance_name(a.name); key=public_key_file(cfg(),a.key); check_no_mount()
+    src=R/'target.raw'; d=R/'instances'; d.mkdir(exist_ok=True); clone=d/(name+'.raw'); private=d/(name+'.login.txt'); meta=d/(name+'.provision.json')
+    if not src.is_file(): fail('Known-good target.raw missing')
+    if any(x.exists() for x in (clone,private,meta)): fail('Instance already exists; choose a new name. No overwrite.')
+    password='Aa9-'+secrets.token_urlsafe(30)
+    xml=unattend(password); ET.fromstring(xml)
+    with os.fdopen(os.open(private,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as f:
+        f.write('Username: dev\nTemporary local password: '+password+'\n')
+    atomic(meta,{'name':name,'source':'target.raw','state':'cloning','created':now()})
+    run(['cp','-c',src,clone]); atomic(meta,{'name':name,'source':'target.raw','state':'cloned','created':now()})
+    with instance_mount(clone,False) as m:
+        win=m/'Windows'; panther=win/'Panther'; answer=panther/'unattend.xml'; payload=win/'Setup'/'Scripts'/'WinArmRuntime'
+        # Refuse ambiguous competing answer files. No registry edits on macOS.
+        for f in (answer,panther/'Unattend'/'Unattend.xml',m/'unattend.xml',win/'System32'/'Sysprep'/'unattend.xml'):
+            if f.exists(): fail(f'Existing answer file: {f}; inspect clone before proceeding')
+        if payload.exists(): fail('Existing runtime provisioning directory')
+        payload.mkdir(parents=True); panther.mkdir(exist_ok=True)
+        for n in ('specialize.cmd','specialize.ps1','finish.ps1'):
+            (payload/n).write_bytes((ROOT/'guest'/n).read_text().replace('\n','\r\n').encode('ascii'))
+        (payload/'authorized.pub').write_bytes((key+'\r\n').encode('utf-8'))
+        # Write answer last, after all scripts exist.
+        answer.write_bytes(xml.encode('utf-8'))
+    atomic(meta,{'name':name,'source':'target.raw','state':'prepared','created':now()})
+    print('Prepared instance:',clone)
+    print('Local console fallback credentials (do not share):',private)
+    print(f'Boot: python3 builder.py boot-target --network --name {name}')
+
+def instance_report(a):
+    name=instance_name(a.name); disk=R/'instances'/(name+'.raw'); dest=R/('instance-'+name+'-report.zip')
+    if not disk.is_file(): fail('Instance disk missing')
+    with instance_mount(disk,True) as m:
+        src=m/'ProgramData'/'WinArm'/'runtime'
+        if not src.is_dir(): fail('Provisioning log directory missing; inspect Setup logs locally (may contain credentials).')
+        with zipfile.ZipFile(dest,'w',zipfile.ZIP_DEFLATED) as z:
+            for f in src.iterdir():
+                if f.is_file() and f.name in ('specialize.log','specialize-status.txt','finish.log','runtime.json'):
+                    z.write(f,f.name)
+    print('Review for sensitive content before sharing:',dest)
+
 def boot_target(a):
     c=cfg()
+    if getattr(a,'ram_mb',None) is not None:
+        if not 512 <= a.ram_mb <= 65536: fail('Invalid RAM size')
+        c['ram_mb']=a.ram_mb
     if a.port is not None:
         if not 1024 <= a.port <= 65535: fail('Invalid SSH forwarded port')
         c['ssh_port']=a.port
@@ -413,6 +622,8 @@ def boot_target(a):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',name): fail('Invalid instance name')
         d=R/'instances'; d.mkdir(exist_ok=True); clone=d/(name+'.raw')
         if clone.exists():
+            meta=d/(name+'.provision.json')
+            if meta.exists() and json.loads(meta.read_text()).get('state')!='prepared': fail('Instance preparation incomplete; inspect or choose a new name.')
             if not a.name: fail('Instance name collision')
             print('Rebooting existing instance:',clone)
         else:
@@ -433,11 +644,13 @@ def recover(a):
     s=state(); s.pop('vm_active',None); s['mount_owned']=False; save(s); print('Cleared lease. Check NTFS clean state before next mount.')
 def main():
     ap=argparse.ArgumentParser(); sub=ap.add_subparsers(dest='cmd',required=True)
-    for name,fn in [('preflight',preflight),('init-work',init_work),('prepare',prepare),('check-inputs',check_inputs),('make-pe',make_pe),('report',report),('status',lambda a: print(json.dumps(state(),indent=2))),('boot-pe',lambda a:vm(cfg(),'manual-pe-'+uuid.uuid4().hex[:6])),('mount',lambda a:attach()),('unmount',lambda a:detach())]: sub.add_parser(name).set_defaults(fn=fn)
+    for name,fn in [('preflight',preflight),('init-work',init_work),('prepare',prepare),('check-inputs',check_inputs),('component-report',component_report),('make-pe',make_pe),('report',report),('status',lambda a: print(json.dumps(state(),indent=2))),('boot-pe',lambda a:vm(cfg(),'manual-pe-'+uuid.uuid4().hex[:6])),('mount',lambda a:attach()),('unmount',lambda a:detach())]: sub.add_parser(name).set_defaults(fn=fn)
     p1=sub.add_parser('run'); p1.add_argument('stage',choices=STAGES); p1.add_argument('--base',default='original.wim',choices=['original.wim','vanilla-updated.wim']); p1.add_argument('--approve',action='store_true'); p1.add_argument('--resume-from-ssh',action='store_true',help='reuse existing offline tree after the verified v0.1.4 SSH failure only'); p1.set_defaults(fn=stage)
     p1=sub.add_parser('collect'); p1.add_argument('--job'); p1.set_defaults(fn=collect)
     p1=sub.add_parser('promote'); p1.add_argument('--approve',action='store_true'); p1.add_argument('--evidence',required=True); p1.set_defaults(fn=promote)
-    p1=sub.add_parser('boot-target'); p1.add_argument('--reference',action='store_true'); p1.add_argument('--network',action='store_true'); p1.add_argument('--name'); p1.add_argument('--port',type=int); p1.set_defaults(fn=boot_target)
+    p1=sub.add_parser('prepare-instance'); p1.add_argument('--name',required=True); p1.add_argument('--key'); p1.set_defaults(fn=prepare_instance)
+    p1=sub.add_parser('instance-report'); p1.add_argument('--name',required=True); p1.set_defaults(fn=instance_report)
+    p1=sub.add_parser('boot-target'); p1.add_argument('--reference',action='store_true'); p1.add_argument('--network',action='store_true'); p1.add_argument('--name'); p1.add_argument('--port',type=int); p1.add_argument('--ram-mb',type=int); p1.set_defaults(fn=boot_target)
     p1=sub.add_parser('backup'); p1.add_argument('directory'); p1.set_defaults(fn=backup)
     p1=sub.add_parser('plan'); p1.add_argument('--job'); p1.set_defaults(fn=plan)
     p1=sub.add_parser('recover'); p1.add_argument('--confirm',action='store_true'); p1.set_defaults(fn=recover)
