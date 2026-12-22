@@ -4,7 +4,7 @@ param([Parameter(Mandatory)][string]$Iso, [Parameter(Mandatory)][string]$VirtioI
       [Parameter(Mandatory)][string]$Vhdx)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-function Mount([string]$Path) { "$((Mount-DiskImage $Path -PassThru | Get-Volume).DriveLetter):" }
+function MountIso([string]$Path) { "$((Mount-DiskImage $Path -PassThru | Get-Volume).DriveLetter):" }
 
 '== Create the disk and apply Windows'
 @"
@@ -19,7 +19,7 @@ create partition primary
 format quick fs=ntfs label=Windows
 assign letter=W
 "@ | diskpart
-$wim = "$(Mount $Iso)\sources\install.wim"
+$wim = "$(MountIso $Iso)\sources\install.wim"
 $index = (Get-WindowsImage -ImagePath $wim | Where-Object ImageName -match 'IoT Enterprise LTSC' | Select-Object -First 1).ImageIndex
 Expand-WindowsImage -ImagePath $wim -Index $index -ApplyPath W:\ | Out-Null
 Dismount-DiskImage $Iso | Out-Null
@@ -64,7 +64,7 @@ $health = (Repair-WindowsImage -Path W:\ -ScanHealth).ImageHealthState
 if ($health -ne 'Healthy') { throw "Component store is $health" }
 
 '== Configure'
-Add-WindowsDriver -Path W:\ -Driver "$(Mount $VirtioIso)\NetKVM\w11\ARM64" | Out-Null
+Add-WindowsDriver -Path W:\ -Driver "$(MountIso $VirtioIso)\NetKVM\w11\ARM64" | Out-Null
 reg load HKLM\IMAGE W:\Windows\System32\config\SYSTEM
 reg import image\system.reg
 reg unload HKLM\IMAGE
