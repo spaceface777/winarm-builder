@@ -1,7 +1,0 @@
-# Microsoft documented IoT removable features, keep experimental categories intact.
-Microsoft-Windows-BioEnrollment-UX
-Microsoft-Windows-Printer-Drivers
-Microsoft-Windows-Printing-PremiumTools
-Microsoft-Windows-RecoveryDrive
-Microsoft-Windows-ScreenSavers-3D
-Microsoft-Windows-Shell-Wallpaper-Common

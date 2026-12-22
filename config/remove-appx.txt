@@ -1,2 +1,0 @@
-# Deliberately empty pending actual provisioned AppX inventory.
-# Add full PackageName strings for Store/consumer apps only; preserve frameworks.

@@ -1,0 +1,56 @@
+# Run directly, this tests the build with Microsoft's evaluation ISO and publishes nothing.
+# Called from another repository, it builds from that repository's "base" release and publishes there.
+name: build
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    runs-on: windows-11-arm
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: spaceface777/winarm-builder
+
+      - name: Download inputs
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Get-PSDrive C | Format-Table Used, Free
+          if ($env:GITHUB_REPOSITORY -ne 'spaceface777/winarm-builder') {
+            gh release download base --repo $env:GITHUB_REPOSITORY --pattern 'windows.iso.*'
+            cmd /c 'copy /b windows.iso.* windows.iso >nul && del windows.iso.*'
+            $sha = 'f8f068cdc90c894a55d8c8530db7c193234ba57bb11d33b71383839ac41246b4'
+          } else {
+            curl.exe -sSfLo windows.iso 'https://go.microsoft.com/fwlink/?linkid=2269595&clcid=0x409&culture=en-us&country=us'
+            $sha = 'ccec358a760c3c581249f091ed42d04f37b2b99c347b7a58257c3cc272d7982c'
+          }
+          $actual = (Get-FileHash windows.iso).Hash
+          if ($actual -ne $sha) { throw "Windows ISO checksum mismatch: $actual" }
+          curl.exe -sSfLo virtio.iso https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
+          gh release download --repo PowerShell/Win32-OpenSSH --pattern 'OpenSSH-ARM64-*.msi' --output openssh.msi
+          curl.exe -sSfLo keys https://github.com/${{ github.repository_owner }}.keys
+
+      - name: Build
+        id: build
+        run: ./build.ps1 -Iso $PWD\windows.iso -VirtioIso $PWD\virtio.iso -SshMsi openssh.msi -AuthorizedKeys keys -Vhdx $PWD\winarm.vhdx
+
+      - name: Compress
+        run: |
+          Remove-Item *.iso
+          7z a -mx=5 -v1900m winarm.7z winarm.vhdx
+          Get-Item winarm.* | Format-Table Name, Length
+
+      - name: Publish
+        if: github.repository != 'spaceface777/winarm-builder'
+        run: gh release create "${{ steps.build.outputs.build }}-${{ github.run_number }}" (Get-Item winarm.7z.*) --repo $env:GITHUB_REPOSITORY --title "Windows 11 IoT Enterprise LTSC ARM64 ${{ steps.build.outputs.build }}" --notes "Built by run ${{ github.run_id }}."

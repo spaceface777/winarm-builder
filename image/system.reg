@@ -1,0 +1,31 @@
+Windows Registry Editor Version 5.00
+
+; No page file, crash dumps, hibernation or fast startup.
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Control\Session Manager\Memory Management]
+"PagingFiles"=hex(7):00,00
+
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Control\CrashControl]
+"CrashDumpEnabled"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Control\Power]
+"HibernateEnabled"=dword:00000000
+"HibernateEnabledDefault"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Control\Session Manager\Power]
+"HiberbootEnabled"=dword:00000000
+
+; Disabled services. Updates arrive as new images, so Windows Update stays off.
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\wuauserv]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\WSearch]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\Spooler]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\DiagTrack]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\CDPSvc]
+"Start"=dword:00000004
