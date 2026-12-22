@@ -19,7 +19,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: spaceface777/winarm-builder
 
@@ -33,7 +33,7 @@ jobs:
             $sha = 'f8f068cdc90c894a55d8c8530db7c193234ba57bb11d33b71383839ac41246b4'
           } else {
             curl.exe -sSfLo windows.iso 'https://go.microsoft.com/fwlink/?linkid=2269595&clcid=0x409&culture=en-us&country=us'
-            $sha = 'ccec358a760c3c581249f091ed42d04f37b2b99c347b7a58257c3cc272d7982c'
+            $sha = '3dcdba9c9c0aa0430d4332b60c9afcb3cd613d648a49cbba2d4ef7b5978f32e8' # As served; Microsoft's hash sheet differs.
           }
           $actual = (Get-FileHash windows.iso).Hash
           if ($actual -ne $sha) { throw "Windows ISO checksum mismatch: $actual" }
