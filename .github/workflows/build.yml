@@ -28,8 +28,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           Get-PSDrive C | Format-Table Used, Free
           if ($env:GITHUB_REPOSITORY -ne 'spaceface777/winarm-builder') {
-            gh release download base --repo $env:GITHUB_REPOSITORY --pattern 'windows.iso.*'
-            cmd /c 'copy /b windows.iso.* windows.iso >nul && del windows.iso.*'
+            gh release download base --repo $env:GITHUB_REPOSITORY --pattern 'windows.iso.a?'
+            cmd /c 'copy /b windows.iso.a? windows.iso >nul'
             $sha = 'f8f068cdc90c894a55d8c8530db7c193234ba57bb11d33b71383839ac41246b4'
           } else {
             curl.exe -sSfLo windows.iso 'https://go.microsoft.com/fwlink/?linkid=2269595&clcid=0x409&culture=en-us&country=us'

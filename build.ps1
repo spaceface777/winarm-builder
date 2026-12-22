@@ -36,6 +36,7 @@ foreach ($search in $updates) {
     $update = Get-MSCatalogUpdate -Search $search -GetFramework:($search -match '\.NET') | Where-Object Title -match '24H2 for arm64' | Select-Object -First 1
     if (-not $update) { throw "No update found for: $search" }
     $update.Title
+    if ($update.Title -match '\((26100\.\d+)\)') { $build = $Matches[1] }
     $dir = (New-Item "updates" -ItemType Directory -Force).FullName
     Save-MSCatalogUpdate $update -Destination $dir -DownloadAll
     # DISM picks up any checkpoint updates sitting next to the target.
@@ -75,7 +76,6 @@ Copy-Item $SshMsi W:\Windows\Setup\Scripts\openssh.msi
 Copy-Item $AuthorizedKeys W:\ProgramData\ssh\administrators_authorized_keys
 bcdboot W:\Windows /s S: /f UEFI
 
-$build = (Get-ItemProperty W:\Windows\System32\ntoskrnl.exe).VersionInfo.ProductVersion
 Optimize-Volume -DriveLetter W -ReTrim
 "select vdisk file=`"$Vhdx`"`ndetach vdisk" | diskpart
 "== Built $build"
