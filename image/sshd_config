@@ -1,0 +1,7 @@
+# Key login only, for administrators.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
+Subsystem sftp sftp-server.exe
+# All connections through QEMU's network share one address, so a single port probe would lock everyone out.
+PerSourcePenalties no

@@ -39,17 +39,27 @@ jobs:
           if ($actual -ne $sha) { throw "Windows ISO checksum mismatch: $actual" }
           curl.exe -sSfLo virtio.iso https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
           gh release download --repo PowerShell/Win32-OpenSSH --pattern 'OpenSSH-ARM64-*.msi' --output openssh.msi
+          gh release download --repo facebook/zstd --pattern 'zstd-*-win-arm64.zip' --output zstd.zip
+          curl.exe -sSfLo wimlib.zip https://wimlib.net/downloads/wimlib-1.14.5-windows-aarch64-bin.zip
+          Expand-Archive zstd.zip
+          Expand-Archive wimlib.zip
           curl.exe -sSfLo keys https://github.com/${{ github.repository_owner }}.keys
 
       - name: Build
         id: build
-        run: ./build.ps1 -Iso $PWD\windows.iso -VirtioIso $PWD\virtio.iso -SshMsi openssh.msi -AuthorizedKeys keys -Vhdx $PWD\winarm.vhdx
+        run: ./build.ps1 -Iso $PWD\windows.iso -VirtioIso $PWD\virtio.iso -SshMsi openssh.msi -AuthorizedKeys keys -Wimlib wimlib\wimlib-imagex.exe -Vhdx $PWD\winarm.vhdx
 
       - name: Compress
         run: |
-          7z a -mx=5 -v1900m winarm.7z winarm.vhdx
+          $PSNativeCommandUseErrorActionPreference = $true
+          & (Get-ChildItem zstd -Recurse -Filter zstd.exe).FullName -6 -T0 -q winarm.vhdx
+          # Release files must be under 2 GiB. The runner's split and 7z are emulated x86; curl is native and can copy ranges.
+          $size = (Get-Item winarm.vhdx.zst).Length
+          for ($i = 0; $i * 1900MB -lt $size; $i++) {
+            curl.exe -sSf -r "$($i * 1900MB)-$(($i + 1) * 1900MB - 1)" -o "winarm.vhdx.zst.$($i + 1)" "file:///$($PWD.Path -replace '\\', '/')/winarm.vhdx.zst"
+          }
           Get-Item winarm.* | Format-Table Name, Length
 
       - name: Publish
         if: github.repository != 'spaceface777/winarm-builder'
-        run: gh release create "${{ steps.build.outputs.build }}-${{ github.run_number }}" (Get-Item winarm.7z.*) --repo $env:GITHUB_REPOSITORY --title "Windows 11 IoT Enterprise LTSC ARM64 ${{ steps.build.outputs.build }}" --notes "Built by run ${{ github.run_id }}."
+        run: gh release create "${{ steps.build.outputs.build }}-${{ github.run_number }}" (Get-Item winarm.vhdx.zst.?) --repo $env:GITHUB_REPOSITORY --title "Windows 11 IoT Enterprise LTSC ARM64 ${{ steps.build.outputs.build }}" --notes "Built by run ${{ github.run_id }}."

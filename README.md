@@ -2,11 +2,12 @@
 
 Builds a patched, slimmed Windows 11 IoT Enterprise LTSC 2024 ARM64 disk image for virtual machines, entirely on GitHub Actions.
 
-[`build.ps1`](build.ps1) applies the Windows ISO to a VHDX and installs the latest cumulative and .NET updates. It then removes unused components, adds the virtio network driver and makes the disk bootable. The files in [`image/`](image) go into the image:
+[`build.ps1`](build.ps1) installs the latest cumulative and .NET updates into the ISO's `install.wim`, removes Edge (WebView2 stays) and other unused components, and adds the virtio network driver. Only then does it write the finished image to a blank VHDX, with wimlib's LZX compression, and make it bootable. The files in [`image/`](image) go into the image:
 
 - `system.reg`: no page file or hibernation, and a few services disabled, including Windows Update
 - `unattend.xml`: skips setup and creates the administrator account `dev`
-- `SetupComplete.cmd`: on first boot, installs OpenSSH and removes Edge (WebView2 stays)
+- `sshd_config`: SSH with keys only
+- `SetupComplete.cmd`: on first boot, installs OpenSSH and turns off automatic updates
 
 ## Images
 
@@ -22,8 +23,8 @@ Running the workflow in this repository tests the build with Microsoft's evaluat
 Download and unpack the latest release:
 
 ```sh
-gh release download --repo spaceface777/winarm-images --pattern 'winarm.7z.*'
-7zz x winarm.7z.001
+gh release download --repo spaceface777/winarm-images --pattern 'winarm.vhdx.zst.*'
+cat winarm.vhdx.zst.* | zstd -d -o winarm.vhdx
 ```
 
 Boot it on an Apple Silicon Mac:

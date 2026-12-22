@@ -1,5 +1,9 @@
 Windows Registry Editor Version 5.00
 
+; Virtual machines keep their hardware clock in UTC.
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Control\TimeZoneInformation]
+"RealTimeIsUniversal"=dword:00000001
+
 ; No page file, crash dumps, hibernation or fast startup.
 [HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Control\Session Manager\Memory Management]
 "PagingFiles"=hex(7):00,00
@@ -16,6 +20,12 @@ Windows Registry Editor Version 5.00
 
 ; Disabled services. Updates arrive as new images, so Windows Update stays off.
 [HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\wuauserv]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\UsoSvc]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\WaaSMedicSvc]
 "Start"=dword:00000004
 
 [HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\WSearch]
