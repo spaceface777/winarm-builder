@@ -32,6 +32,10 @@ if /i "%STAGE%"=="service" goto service
 if /i "%STAGE%"=="prune-prep" goto pruneprep
 if /i "%STAGE%"=="prune-extra" goto pruneextra
 if /i "%STAGE%"=="cleanup" goto cleanup
+if /i "%STAGE%"=="finalize-offline" goto finalizeoffline
+if /i "%STAGE%"=="deploy-next" goto deploynext
+if /i "%STAGE%"=="deploy-final" goto deployfinal
+if /i "%STAGE%"=="factory-capture" goto factorycapture
 if /i "%STAGE%"=="prune" goto prune
 if /i "%STAGE%"=="deploy" goto deploy
 if /i "%STAGE%"=="reference" goto reference
@@ -224,8 +228,15 @@ if exist "%OFF%\Windows\WinSxS\pending.xml" (call :note "pending.xml present" & 
 >>"%JOB%\checkpoint.txt" echo extra-pass-complete
 >"%JOB%\next.txt" echo Collect component-report; no resetbase, capture or deployment yet.
 goto success
+
 :reference
 set "SOURCE=%ART%\vanilla-candidate.wim"
+goto deploycommon
+:deployfinal
+set "SOURCE=%ART%\pruned-final.wim"
+goto deploycommon
+:deploynext
+set "SOURCE=%ART%\pruned-next.wim"
 goto deploycommon
 :deploy
 set "SOURCE=%ART%\pruned.wim"
@@ -255,18 +266,21 @@ if /i "%STAGE%"=="reference" (
 ) else (
   call :exec "%WIMLIB%" apply "%SOURCE%" 1 W:\ --compact=lzx --check || goto failed
 )
+if /i "%STAGE%"=="deploy-final" goto provision
 if exist "%WORK%\inputs\drivers\*.inf" goto inject
 for /r "%WORK%\inputs\drivers" %%F in (*.inf) do if exist "%%~fF" goto inject
 goto provision
 :inject
 call :exec dism %DOP% /Image:W:\ /Add-Driver /Driver:"%WORK%\inputs\drivers" /Recurse || goto failed
 :provision
+if /i "%STAGE%"=="deploy-final" goto bootfiles
 mkdir W:\Windows\Setup\Scripts 2>nul
 copy /y "%WORK%\guest\validate.ps1" W:\Windows\Setup\Scripts\winarm-validate.ps1 >>"%JOB%\console.log" || goto failed
-if /i "%STAGE%"=="deploy" (
+if /i not "%STAGE%"=="reference" (
   copy /y "%WORK%\guest\configure-ssh.ps1" W:\Windows\Setup\Scripts\winarm-configure-ssh.ps1 >>"%JOB%\console.log" || goto failed
   if exist "%WORK%\config\ssh-public-key.pub" copy /y "%WORK%\config\ssh-public-key.pub" W:\Windows\Setup\Scripts\winarm-ssh.pub >>"%JOB%\console.log"
 )
+:bootfiles
 call :exec bcdboot W:\Windows /s S: /f UEFI /v || goto failed
 if not exist S:\EFI\Boot mkdir S:\EFI\Boot
 if not exist S:\EFI\Boot\bootaa64.efi copy /y S:\EFI\Microsoft\Boot\bootmgfw.efi S:\EFI\Boot\bootaa64.efi >>"%JOB%\console.log"
@@ -277,6 +291,49 @@ goto success
 call :refvolume || goto failed
 call :refreport || goto failed
 goto success
+:factorycapture
+if exist "%ART%\pruned-final.wim" goto failed
+if exist "%ART%\pruned-final.wim.partial.wim" goto failed
+call :refvolume || goto failed
+if not exist W:\factory\WINARM-FACTORY.ID goto failed
+findstr /x /c:"WINARM-FACTORY-V1" W:\factory\WINARM-FACTORY.ID >nul || goto failed
+if not exist W:\factory\ready-to-seal.txt goto failed
+findstr /i /x /c:"ImageState=IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE" W:\Windows\Setup\State\State.ini >nul || (echo Sysprep generalization not proven & goto failed)
+if exist W:\Users\dev goto failed
+if exist W:\ProgramData\ssh\ssh_host_*_key goto failed
+if exist W:\Windows\Panther\unattend.xml goto failed
+if exist W:\Windows\WinSxS\pending.xml goto failed
+call :exec dism %DOP% /Image:W:\ /Get-Packages /Format:Table || goto failed
+findstr /i /c:"Install Pending" /c:"Uninstall Pending" "%JOB%\last.txt" >nul && goto failed
+mkdir "%JOB%\factory" 2>nul
+copy /y W:\factory\*.log "%JOB%\factory\" || goto failed
+copy /y W:\factory\*.txt "%JOB%\factory\" || goto failed
+if exist W:\ProgramData\WinArm\runtime\finish.log copy /y W:\ProgramData\WinArm\runtime\finish.log "%JOB%\factory\" || goto failed
+if exist W:\ProgramData\WinArm\runtime\runtime.json copy /y W:\ProgramData\WinArm\runtime\runtime.json "%JOB%\factory\" || goto failed
+rem Exclude only our own transient inputs and logs, after copying evidence to WORK.
+rem Keep the factory marker until capture succeeds; exclude directory via capture config.
+>"%JOB%\capture.ini" echo [ExclusionList]
+>>"%JOB%\capture.ini" echo \factory
+>>"%JOB%\capture.ini" echo \ProgramData\WinArm
+>>"%JOB%\capture.ini" echo \pagefile.sys
+>>"%JOB%\capture.ini" echo \hiberfil.sys
+>>"%JOB%\capture.ini" echo \swapfile.sys
+>>"%JOB%\capture.ini" echo \System Volume Information
+>>"%JOB%\capture.ini" echo \$Recycle.Bin
+>>"%JOB%\capture.ini" echo \Windows\CSC
+>>"%JOB%\capture.ini" echo \Windows\Temp\*
+>>"%JOB%\capture.ini" echo \Windows\Setup\Scripts\winarm-ssh.pub
+>>"%JOB%\capture.ini" echo \Windows\Setup\Scripts\winarm-configure-ssh.ps1
+>>"%JOB%\capture.ini" echo \Windows\Setup\Scripts\winarm-validate.ps1
+>>"%JOB%\capture.ini" echo \$ntfs.log
+>>"%JOB%\capture.ini" echo \RECYCLER
+call :exec dism %DOP% /Capture-Image /ImageFile:"%ART%\pruned-final.wim.partial.wim" /CaptureDir:W:\ /Name:"WinARM prefinalized ARM64" /Compress:max /ConfigFile:"%JOB%\capture.ini" /CheckIntegrity /Verify || goto failed
+call :exec "%WIMLIB%" verify "%ART%\pruned-final.wim.partial.wim" || goto failed
+call :exec "%WIMLIB%" info "%ART%\pruned-final.wim.partial.wim" || goto failed
+move "%ART%\pruned-final.wim.partial.wim" "%ART%\pruned-final.wim" || goto failed
+>"%ART%\pruned-final.experimental.txt" echo Generalized factory WIM; clean deployment acceptance required.
+goto success
+
 :recapture
 if exist "%ART%\vanilla-candidate.wim" (echo Archive old candidate first. & goto failed)
 call :refvolume || goto failed
@@ -491,6 +548,95 @@ exit /b 0
 >>"%JOB%\disks.script" echo list volume
 call :exec diskpart /s "%JOB%\disks.script"
 exit /b %errorlevel%
+
+:finalizeoffline
+rem Experimental continuation of existing derivative, never modifies canonical or existing pruned WIM.
+if not exist "%ART%\vanilla-updated.wim" goto failed
+if not exist "%ART%\master.json" goto failed
+if not exist "%ART%\pruned.wim" goto failed
+if not exist "%OFF%\Windows\System32\config\SYSTEM" goto failed
+if exist "%ART%\pruned-next.wim" goto failed
+if exist "%ART%\pruned-next.wim.partial.wim" goto failed
+set "ORIGIN="
+set /p "ORIGIN="<"%WORK%\offline-source.txt"
+if not "%ORIGIN%"=="cleanup-complete" if not "%ORIGIN%"=="cleanup-in-progress" goto failed
+call :inventory before || goto failed
+call :finalchecks before || goto failed
+>"%WORK%\offline-source.txt" echo finalize-offline-in-progress
+>"%JOB%\checkpoint.txt" echo final-preflight-complete
+for /f "usebackq eol=# delims=" %%P in ("%WORK%\config\late-capabilities.txt") do (
+  call :prepcap "%%P" || goto failed
+  call :finalcapcheck "%%P" || goto failed
+)
+call :inventory after || goto failed
+call :finalchecks after || goto failed
+call :offlineprofile || goto failed
+>>"%JOB%\checkpoint.txt" echo offline-profile-complete
+rem Do not repeat ResetBase or pretend the old offline health discrepancy is resolved.
+call :capture "%OFF%" "%ART%\pruned-next.wim" || goto failed
+>"%ART%\pruned-next.experimental.txt" echo Experimental derivative; online DISM and SFC on a clean new instance are mandatory.
+>"%WORK%\offline-source.txt" echo finalize-offline-complete
+>>"%JOB%\checkpoint.txt" echo final-capture-complete
+goto success
+
+:finalcapcheck
+call :exec dism %DOP% /Image:"%OFF%" /Get-CapabilityInfo /CapabilityName:"%~1" || exit /b 1
+findstr /i /r /c:"^ *State *: *Not Present *$" "%JOB%\last.txt" >nul || exit /b 1
+exit /b 0
+
+:finalchecks
+findstr /i /r /c:"EditionID *REG_SZ *IoTEnterpriseS *$" "%JOB%\%~1-version.txt" >nul || exit /b 1
+findstr /i /c:"Install Pending" /c:"Uninstall Pending" "%JOB%\%~1-Packages.txt" >nul
+if errorlevel 2 exit /b 1
+if not errorlevel 1 exit /b 1
+if exist "%OFF%\Windows\WinSxS\pending.xml" exit /b 1
+if exist "%JOB%\reboot-required.txt" exit /b 1
+call :sshstate %~1-ssh || exit /b 1
+findstr /i /r /c:"^ *State *: *Installed *$" "%JOB%\%~1-ssh.txt" >nul || exit /b 1
+findstr /i /c:"netkvm.inf" "%JOB%\%~1-drivers.txt" >nul || exit /b 1
+exit /b 0
+
+:offlineprofile
+reg load HKLM\WINARM_FINALSYSTEM "%OFF%\Windows\System32\config\SYSTEM" >>"%JOB%\console.log" 2>&1 || exit /b 1
+set "PROFILE_BAD=0"
+set "PROFILE_SEEN=0"
+reg query HKLM\WINARM_FINALSYSTEM >"%JOB%\profile-keys.txt" 2>&1 || set "PROFILE_BAD=1"
+for /f "tokens=*" %%K in ('findstr /r /i "ControlSet[0-9][0-9][0-9]$" "%JOB%\profile-keys.txt"') do call :profilecontrol "%%K"
+reg unload HKLM\WINARM_FINALSYSTEM >>"%JOB%\console.log" 2>&1 || exit /b 1
+if not "%PROFILE_SEEN%"=="1" exit /b 1
+if not "%PROFILE_BAD%"=="0" exit /b 1
+exit /b 0
+
+:profilecontrol
+set "PROFILE_SEEN=1"
+rem REG_MULTI_SZ empty list, not a string containing a pagefile path.
+>"%JOB%\memory.reg" echo REGEDIT4
+>>"%JOB%\memory.reg" echo.
+>>"%JOB%\memory.reg" echo [%~1\Control\Session Manager\Memory Management]
+>>"%JOB%\memory.reg" echo "PagingFiles"=hex^(7^):00,00,00,00
+>>"%JOB%\memory.reg" echo.
+>>"%JOB%\memory.reg" echo [%~1\Control\CrashControl]
+>>"%JOB%\memory.reg" echo "CrashDumpEnabled"=dword:00000000
+>>"%JOB%\memory.reg" echo.
+>>"%JOB%\memory.reg" echo [%~1\Control\Power]
+>>"%JOB%\memory.reg" echo "HibernateEnabled"=dword:00000000
+>>"%JOB%\memory.reg" echo "HibernateEnabledDefault"=dword:00000000
+>>"%JOB%\memory.reg" echo.
+>>"%JOB%\memory.reg" echo [%~1\Control\Session Manager\Power]
+>>"%JOB%\memory.reg" echo "HiberbootEnabled"=dword:00000000
+>>"%JOB%\memory.reg" echo.
+rem reg query emits HKEY_LOCAL_MACHINE, required by REGEDIT4.
+call :exec reg import "%JOB%\memory.reg" || set "PROFILE_BAD=1"
+call :exec reg query "%~1\Control\Session Manager\Memory Management" /v PagingFiles || set "PROFILE_BAD=1"
+for %%S in (WSearch Spooler DiagTrack CDPSvc wuauserv) do call :profileservice "%~1" "%%S"
+exit /b 0
+
+:profileservice
+reg query "%~1\Services\%~2" /v Start >nul 2>&1 || (call :note "Expected service absent or inaccessible: %~2" & set "PROFILE_BAD=1" & exit /b 0)
+call :exec reg add "%~1\Services\%~2" /v Start /t REG_DWORD /d 4 /f || set "PROFILE_BAD=1"
+call :exec reg query "%~1\Services\%~2" /v Start || set "PROFILE_BAD=1"
+exit /b 0
+
 
 :cleanup
 call :note "Cleanup existing derivative only; master WIM untouched"

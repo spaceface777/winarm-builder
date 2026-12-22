@@ -6,3 +6,7 @@ Language.TextToSpeech~~~en-US~0.0.1.0
 MathRecognizer~~~~0.0.1.0
 Microsoft.Wallpapers.Extended~~~~0.0.1.0
 Print.Management.Console~~~~0.0.1.0
+Microsoft.Windows.MSPaint~~~~0.0.1.0
+Microsoft.Windows.SnippingTool~~~~0.0.1.0
+Microsoft.Windows.PowerShell.ISE~~~~0.0.1.0
+App.StepsRecorder~~~~0.0.1.0

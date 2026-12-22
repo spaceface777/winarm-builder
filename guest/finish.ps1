@@ -1,15 +1,15 @@
 # Run via elevated SSH or the dev administrator console, after OOBE.
 # -MeasureOnly does not request changes. Reboot after first configuration.
-param([switch]$MeasureOnly,[switch]$KeepEdge)
+param([switch]$MeasureOnly,[switch]$KeepEdge,[switch]$Factory)
 $ErrorActionPreference = 'Stop'
 $logdir = Join-Path $env:ProgramData 'WinArm\runtime'
 New-Item $logdir -ItemType Directory -Force | Out-Null
 Start-Transcript -Path (Join-Path $logdir 'finish.log') -Append
 $failures = @()
-function Step($Name,[scriptblock]$Body) {
-    Write-Host "[$(Get-Date -Format o)] $Name"
-    try { & $Body }
-    catch { $script:failures += "${Name}: $_"; Write-Warning "${Name}: $_" }
+function Step($StepLabel,[scriptblock]$Body,[object[]]$StepArguments=@()) {
+    Write-Host "[$(Get-Date -Format o)] $StepLabel"
+    try { & $Body @StepArguments }
+    catch { $script:failures += "${StepLabel}: $_"; Write-Warning "${StepLabel}: $_" }
 }
 function Native($Exe,[string[]]$Arguments) {
     & $Exe @Arguments
@@ -55,7 +55,8 @@ function RemoveBrowser {
 }
 try {
     $setup = Get-ItemProperty 'HKLM:\SYSTEM\Setup'
-    if (-not $MeasureOnly -and ($setup.OOBEInProgress -or $setup.SystemSetupInProgress)) { throw 'Setup/OOBE is still in progress; no finalization changes made.' }
+    if ($Factory -and (([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -notmatch '-500$') -or -not (Test-Path C:\factory\WINARM-FACTORY.ID) -or (Test-Path C:\Users\dev))) { throw 'Factory mode requires the dedicated audit reference' }
+    if (-not $Factory -and -not $MeasureOnly -and ($setup.OOBEInProgress -or $setup.SystemSetupInProgress)) { throw 'Setup/OOBE is still in progress; no finalization changes made.' }
     if (-not $MeasureOnly) {
         Step 'No pagefile' {
             $cs = Get-CimInstance Win32_ComputerSystem
@@ -75,10 +76,18 @@ try {
         Step 'No hibernation' { Native powercfg.exe @('/h','off') }
         Step 'Remove WinRE' {
             # Supported online deregistration first; only then delete exact recovery WIM paths.
-            Native reagentc.exe @('/disable')
             $info = & reagentc.exe /info 2>&1
             $rc = $LASTEXITCODE; $info | Out-Host
-            if ($rc -ne 0 -or ($info -join "`n") -notmatch 'Windows RE status:\s*Disabled') { throw 'Could not verify WinRE disabled; payload retained' }
+            if ($rc -ne 0) { throw "reagentc /info exited $rc; payload retained" }
+            if (($info -join "`n") -notmatch 'Windows RE status:\s*Disabled') {
+                if (($info -join "`n") -notmatch 'Windows RE status:\s*Enabled') { throw 'Unrecognized WinRE status; payload retained' }
+                & reagentc.exe /disable
+                $disableRc = $LASTEXITCODE
+                if ($disableRc -notin @(0,2)) { throw "reagentc /disable exited $disableRc" }
+                $info = & reagentc.exe /info 2>&1
+                $rc = $LASTEXITCODE; $info | Out-Host
+                if ($rc -ne 0 -or ($info -join "`n") -notmatch 'Windows RE status:\s*Disabled') { throw 'Could not verify WinRE disabled; payload retained' }
+            } else { Write-Host 'WinRE already disabled' }
             foreach ($f in @("$env:WINDIR\System32\Recovery\Winre.wim", "$env:SystemDrive\Recovery\WindowsRE\Winre.wim")) {
                 if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop }
                 if (Test-Path -LiteralPath $f) { throw "WinRE file remains: $f" }
@@ -86,12 +95,13 @@ try {
         }
         foreach ($name in @('WSearch','Spooler','DiagTrack','CDPSvc','wuauserv')) {
             Step "Disable service $name" {
-                $svc = Get-Service -Name $name -ErrorAction Stop
-                Set-Service -Name $name -StartupType Disabled -ErrorAction Stop
-                if ($svc.Status -ne 'Stopped') { Stop-Service -Name $name -ErrorAction Stop }
-                $svc = Get-Service -Name $name
+                param([string]$ServiceName)
+                $svc = Get-Service -Name $ServiceName -ErrorAction Stop
+                if ($svc.StartType -ne 'Disabled') { Set-Service -Name $ServiceName -StartupType Disabled -ErrorAction Stop }
+                if ($svc.Status -ne 'Stopped') { Stop-Service -Name $ServiceName -ErrorAction Stop }
+                $svc = Get-Service -Name $ServiceName -ErrorAction Stop
                 if ($svc.Status -ne 'Stopped' -or $svc.StartType -ne 'Disabled') { throw 'Service state verification failed' }
-            }
+            } @($name)
         }
         if (-not $KeepEdge) { Step 'Remove standalone Edge' { RemoveBrowser } }
     }

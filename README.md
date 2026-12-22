@@ -1,6 +1,15 @@
-# WinARM image factory — v0.1.12 (integration draft)
+# WinARM image factory — v0.1.13 (integration draft)
 
 Build host: Apple Silicon macOS. Guest: Windows 11 IoT Enterprise LTSC 2024 ARM64. This is an experimental implementation for a disposable test-VM environment, **not a tested or fully stripped release**. No Windows binaries or proprietary inputs are bundled. Read each gate before proceeding. Never attach a physical disk to this builder. No `clean` is scripted. This repository assumes QEMU/HVF with NVMe storage; adapt only after we have evidence from your machine.
+
+## v0.1.13: runtime finalization repeatability
+
+Fix the Step helper's case-insensitive variable shadowing by passing service
+names explicitly into its script block. Query WinRE first, skip disable when
+already disabled, and verify the disabled state before deleting any payload.
+An unrecognized status or unexpected exit remains a failure. No new pruning
+operations or offline changes. Host-side tests include static regression
+checks; the PowerShell changes need testing on Windows.
 
 ## v0.1.12: runtime finalization
 
@@ -384,3 +393,127 @@ unchanged. Use a fresh unique name for retries; incomplete clone preparations
 are refused by `boot-target`. No Windows guest execution of these changes was
 performed by the author. XML parsing and host-side unit tests are not a substitute
 for Windows Setup schema or runtime validation.
+
+
+### v0.1.14: executable compatibility smoke test
+
+The `guest/compat` directory contains a freestanding Win32 test compiled for
+ARM64, x86 and x64, with source and a rebuild script. It checks Windows loader
+and basic kernel32 calls on an ARM64 host; it does not prove general application
+compatibility or ARM64EC/WebView2 functionality. No network or runtime packages
+required. New prepared instances include the probes in
+`C:\\Windows\\Setup\\Scripts\\WinArmRuntime\\compat`.
+For an existing instance, SCP the directory and run
+`powershell -NoProfile -ep bypass -f .\\compat\\test.ps1`.
+The report is included in `instance-report`. Exit 0 from the PowerShell runner
+means all three probes returned 42 and printed their success message.
+
+### v0.1.15: compatibility test harness correction
+
+Capture exit codes using an explicitly owned .NET Process and capture plain stdout/stderr strings asynchronously. The probe binaries are unchanged. Windows integration retest required.
+
+### v0.1.16: offline continuation and separate next deployment
+
+For the previously tested ResetBase derivative only (including the historical
+`cleanup-in-progress` marker after the offline MumX report), use
+`python3 builder.py run finalize-offline --approve`. This uses the existing
+WORK offline tree, records before/after inventories, removes the four verified
+late capabilities, checks their resulting states, checks for pending servicing,
+and configures no paging, no hibernation/fast startup, no crash dumps, and the
+five verified service start types in every offline SYSTEM control set. It
+captures and verifies `artifacts/pruned-next.wim`; it never overwrites the master
+or `pruned.wim`. It does not perform another ResetBase or claim the previous
+offline health discrepancy is resolved. The original offline tree is modified;
+interruption requires review, not marker reset. Online health validation of a
+fresh clone is mandatory. The three rejected IoT feature names are not added.
+
+After successful collection use `python3 builder.py run deploy-next --approve`.
+Follow the existing manual S:/W: partition and APPLY prompts for the new blank
+`target-next.raw`. The original target and instances are unchanged. Use
+`python3 builder.py prepare-instance --source next --name runtime02` followed by
+`python3 builder.py boot-target --network --name runtime02`. Do not enter audit
+mode or alter protected executables. Run the embedded `finish.ps1` after OOBE,
+reboot, run it with `-MeasureOnly`, then run the embedded `compat/test.ps1`,
+`dism /online /cleanup-image /scanhealth` and `sfc /verifyonly`. Confirm no active
+or on-disk pagefile, hiberfile or swapfile. The offline registry behavior and
+fresh-instance finalization require integration testing. Existing provisioning
+still uses network access during OOBE; WebView2 version is not yet pinned.
+No additional protected component payloads are removed by this release.
+
+### v0.1.17: isolated runtime acceptance and cleanup
+
+Preserve the validated runtime02 disk with a clean-shutdown APFS clone before
+mutating it. `boot-target --network --isolated --name runtime02 --ram-mb 6144`
+adds QEMU SLIRP `restrict=on` while retaining the explicit loopback SSH forward.
+It is opt-in and does not guarantee isolation against hypervisor vulnerabilities.
+Existing network behavior is unchanged unless requested. Check SSH still works.
+Do not use this option to provision a new image expecting online WebView2 updates.
+
+Copy `guest/accept.ps1` to the current instance using SCP. From elevated SSH,
+run `powershell -NoProfile -ep bypass -f .\accept.ps1 -Cleanup`. The script
+checks setup and pending servicing, optionally runs supported online component
+cleanup without ResetBase, then checks DISM, SFC, the four removed capabilities,
+no paging/hibernation, the five service states, WinRE, browser registration and
+WebView2 files, and the existing compatibility probes. It records before,
+after-cleanup and after-validation NTFS usage. A clean reboot and a repeat run
+without `-Cleanup` are required for acceptance. Reports are in
+`C:\ProgramData\WinArm\runtime\accept.json` and `accept.log`, included by
+`instance-report`. English output matching is intentional for the en-US image;
+unexpected output fails closed. The script does not repair files, change security
+services, delete WinSxS files, or perform ARM64EC/WebView2 functional tests.
+No Windows or QEMU integration test was performed by the author.
+
+A provisioned clone is a rollback checkpoint, not a generalized golden image:
+it contains the same machine/account credentials and SSH host keys as its source.
+Do not boot it as an independent instance or distribute it. No generalization
+or automatic credential rotation is introduced by this release.
+
+### v0.1.18: prefinalized derivative WIM, maximum compression
+
+Normal tests continue using `boot-target --network`; `--isolated` is optional only.
+Preserve `vanilla-updated.wim`, its master metadata and independent backup. The
+current migration uses the validated, never-booted `target-next.raw` as a CoW
+scratch reference. No credentials from runtime01 or runtime02 enter the WIM.
+
+1. Shut down the running VM and run `python3 builder.py space`. Retire obsolete
+   artifacts only after confirming that `pruned-next.wim`, `target-next.raw`
+   and runtime02 are intact. Keep canonical inputs and backup. The old
+   `pruned.wim` and `target.raw` are not used by this factory route; retiring
+   them disables the legacy baseline deployment. Named existing instances no
+   longer require target.raw. APFS shared block sizes are not additive.
+2. Download the current ARM64 Evergreen **Standalone Installer** (not the
+   bootstrapper or Fixed Version archive) from Microsoft's WebView2 download
+   page. Keep the exact installer as a build input. Use
+   `python3 builder.py prepare-factory --webview2 /path/to/installer.exe`, then
+   `python3 builder.py boot-factory`. This factory VM alone has no NIC.
+3. At initial OOBE press Ctrl+Shift+F3, enter audit mode, close Sysprep's GUI
+   without selecting any action. From an elevated command prompt run
+   `C:\factory\factory.cmd`. The script checks the input SHA256 and Microsoft
+   Authenticode signature, installs the standalone WebView2 runtime, checks its
+   registered version and native PE architecture, runs the tested finalizer,
+   runs ResetBase and health checks, and invokes Sysprep /generalize /oobe /shutdown.
+   If it stops, inspect the logs; do not boot a successfully sealed reference
+   again. An offline trust-validation failure is not a reason to bypass signing.
+4. `python3 builder.py run factory-capture --approve`, then `c:\r` in WinPE.
+   At the nested shell assign W: to the existing factory Windows partition (not
+   WORK) with DiskPart and exit. Capture requires Sysprep's generalize/reseal
+   state, no pending packages or dev profile, and copies factory logs to WORK.
+   `pruned-final.wim` is captured with DISM /Compress:max (LZX), verified with
+   wimlib, and only then renamed. Temporary installer/scripts, factory logs,
+   paging files, and ordinary scratch files are excluded from capture.
+5. `python3 builder.py run deploy-final --approve`; partition the new target
+   in the normal way. `prepare-instance --source final --name runtime03`, then
+   `boot-target --network --name runtime03`. Run `accept.ps1` without cleanup
+   from the installed WinArmRuntime directory. No heavy finish script needed.
+   Check WebView2 version, WinRE absence, pagefile absence and integrity after
+   Sysprep/OOBE. If acceptance fails preserve the baseline, not the final label.
+
+Limits: no supported physical Defender/Windows Update component removal was
+established for this LTSC build; these payloads and CBS dependencies remain.
+Existing Windows Update service configuration plus automatic update policy are
+not physical removal. WebView2 update infrastructure remains and the runtime
+may update later on connected guests. Installer version is recorded, not a
+promise of future version pinning. ARM64EC/WebView2 functional tests are still
+outstanding. Sysprep and maximum-compression capture of a compact source are
+new integration paths; fail closed if Windows does not accept them. Do not
+apply ResetBase to the canonical master; use it on the disposable derivative.

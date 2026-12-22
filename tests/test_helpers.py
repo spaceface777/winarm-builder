@@ -228,4 +228,18 @@ class Helpers(unittest.TestCase):
         self.assertIn('WebView2 registration or executable lost',script)
         self.assertNotIn('--force-uninstall',script)
         self.assertIn('commitLimitBytes=$mem.CommitLimit',script)
+    def test_finish_service_scope_and_winre_guards(self):
+        script=(builder.ROOT/'guest/finish.ps1').read_text()
+        self.assertIn('function Step($StepLabel,[scriptblock]$Body,[object[]]$StepArguments=@())',script)
+        self.assertIn('& $Body @StepArguments',script)
+        self.assertNotIn('function Step($Name,',script)
+        section=script.split('Step "Disable service $name" {',1)[1].split('if (-not $KeepEdge)',1)[0]
+        self.assertIn('param([string]$ServiceName)',section)
+        self.assertIn('} @($name)',section)
+        self.assertNotIn('Get-Service -Name $name',section)
+        winre=script.split("Step 'Remove WinRE' {",1)[1].split('foreach ($name',1)[0]
+        self.assertLess(winre.index('reagentc.exe /info'),winre.index('reagentc.exe /disable'))
+        self.assertIn('WinRE already disabled',winre)
+        self.assertIn('$disableRc -notin @(0,2)',winre)
+        self.assertLess(winre.index('Could not verify WinRE disabled'),winre.index('Remove-Item -LiteralPath $f'))
 if __name__=='__main__': unittest.main()

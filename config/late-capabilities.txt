@@ -1,0 +1,4 @@
+Microsoft.Windows.MSPaint~~~~0.0.1.0
+Microsoft.Windows.SnippingTool~~~~0.0.1.0
+Microsoft.Windows.PowerShell.ISE~~~~0.0.1.0
+App.StepsRecorder~~~~0.0.1.0

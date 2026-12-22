@@ -6,7 +6,7 @@ R=p.Path(os.environ.get('WINARM_RUNTIME',str(ROOT/'runtime'))).expanduser().reso
 CFG=ROOT/'config'/'local.json'; STATE=R/'state.json'; LOCK=R/'lock'
 SSH_CABS=('OpenSSH-Server-Package.cab','OpenSSH-Server-Package-arm64.cab','OpenSSH-Server-Package-arm64_e5f44f05.cab')
 SSH_CANONICAL='OpenSSH-Server-Package~31bf3856ad364e35~arm64~~.cab'
-STAGES=('probe','service','prune-prep','prune-extra','cleanup','prune','deploy','reference','reference-report','recapture')
+STAGES=('probe','service','prune-prep','prune-extra','cleanup','finalize-offline','prune','deploy','deploy-next','reference','reference-report','recapture','factory-capture','deploy-final')
 
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 def fail(s): raise RuntimeError(s)
@@ -96,6 +96,9 @@ def check_no_mount():
     if state().get('mount_owned'): fail('Unreleased WORK mount lease; check anylinuxfs status and recover.')
     # anylinuxfs status is also logged; script cannot police external processes.
     run(['anylinuxfs','status'],check=False)
+def network_backend(port, isolated=False):
+    return f'user,id=net,restrict={"on" if isolated else "off"},hostfwd=tcp:127.0.0.1:{port}-:22'
+
 def vm(c,tag,with_work=True,disk=None,boot_pe=True,net=False):
     check_no_mount(); f=firmware(c); args=['qemu-system-aarch64','-machine','virt,highmem=on','-accel','hvf','-cpu','host','-smp',str(c.get('cpus',4)),'-m',str(c.get('ram_mb',6144)),'-bios',str(f),'-display','cocoa','-device','ramfb','-device','qemu-xhci,id=xhci','-device','usb-kbd','-device','usb-tablet','-serial','stdio','-monitor','none']
     # Explicit raw format and no physical disks. Use inbox NVMe rather than virtio storage.
@@ -106,7 +109,7 @@ def vm(c,tag,with_work=True,disk=None,boot_pe=True,net=False):
         if media.is_file() and c.get('use_custom_pe',False): args+=['-drive',f'if=none,id=pe,format=raw,readonly=on,file={media}','-device','usb-storage,drive=pe,bootindex=1']
         else: args+=['-drive',f'if=none,id=pe,media=cdrom,format=raw,readonly=on,file={iso(c)}','-device','usb-storage,drive=pe,bootindex=1']
     if net:
-        port=int(c.get('ssh_port',2222)); args+=['-netdev',f'user,id=net,hostfwd=tcp:127.0.0.1:{port}-:22','-device','virtio-net-pci,netdev=net']
+        port=int(c.get('ssh_port',2222)); args+=['-netdev',network_backend(port,c.get('isolated',False)),'-device','virtio-net-pci,netdev=net']
     else: args+=['-nic','none']
     if any(',' in str(x) for x in [WORK,disk or '',iso(c)]): fail('Comma in QEMU backing path unsupported by this version.')
     s=state(); s['vm_active']={'tag':tag,'started':now(),'host_pid':os.getpid()}; save(s)
@@ -413,20 +416,32 @@ def check_cleanup_ready(w,s):
         fail('Missing completed extra-pass checkpoint')
     return job
 
+def check_final_offline(w):
+    marker=w/'offline-source.txt'
+    if not marker.is_file() or marker.read_text().strip() not in ('cleanup-complete','cleanup-in-progress'):
+        fail('Expected existing cleanup derivative; no automatic reapply or retry.')
+    for rel in ('artifacts/vanilla-updated.wim','artifacts/master.json','artifacts/pruned.wim','offline/Windows/System32/config/SYSTEM'):
+        if not (w/rel).is_file(): fail('Missing '+rel)
+    for rel in ('artifacts/pruned-next.wim','artifacts/pruned-next.wim.partial.wim'):
+        if (w/rel).exists(): fail('Next artifact already exists: '+rel)
+    if (w/'offline/Windows/WinSxS/pending.xml').exists(): fail('Pending servicing; review before finalizing.')
+
 def stage(a):
     c=cfg(); s=state(); tag=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+a.stage+'-'+uuid.uuid4().hex[:6]
-    if a.stage in ('prune-prep','prune-extra','cleanup','prune','deploy') and not a.approve: fail('Explicit --approve required after reviewing previous inventory and pending servicing.')
+    if a.stage in ('prune-prep','prune-extra','cleanup','finalize-offline','prune','deploy','deploy-next','factory-capture','deploy-final') and not a.approve: fail('Explicit --approve required after reviewing previous inventory and pending servicing.')
     if a.stage=='service' and a.base not in ('original.wim','vanilla-updated.wim'): fail('Invalid base')
     if a.resume_from_ssh and a.stage!='service': fail('--resume-from-ssh is only valid for service')
     disk=None
     resume_extra=False
-    if a.stage in ('deploy','reference'):
-        disk=R/('target.raw' if a.stage=='deploy' else 'reference.raw')
+    if a.stage in ('deploy','deploy-next','deploy-final','reference'):
+        disk=R/{'deploy':'target.raw','deploy-next':'target-next.raw','deploy-final':'target-final.raw','reference':'reference.raw'}[a.stage]
         if disk.exists(): fail(f'{disk} exists; move it aside before creating a new blank disk.')
-        run(['qemu-img','create','-f','raw',disk,c.get('target_size','32G')])
     if a.stage in ('recapture','reference-report'):
         disk=R/'reference.raw'
         if not disk.is_file() or (a.stage=='recapture' and not a.approve): fail('Requires reference.raw; recapture requires --approve after sysprep/shutdown.')
+    if a.stage=='factory-capture':
+        disk=R/'factory.raw'
+        if not disk.is_file() or not (R/'factory-input.json').is_file(): fail('Missing prepared factory.raw or its input record')
     with workspace() as w:
         if not (w/'inputs/manifest.json').is_file() or not (w/'tools/wimlib/wimlib-imagex.exe').is_file(): fail('Preparation incomplete; run prepare first.')
         selected=package_cohorts(w,c) if a.stage=='service' else {}
@@ -436,7 +451,7 @@ def stage(a):
         j=w/'jobs'/tag; j.mkdir()
         if a.stage=='service' and not (w/'inputs'/a.base).exists() and a.base=='original.wim': fail('Run prepare')
         if a.stage=='service' and a.base=='vanilla-updated.wim' and not (w/'artifacts'/a.base).exists(): fail('No promoted master')
-        required={'prune-prep':'vanilla-updated.wim','prune-extra':'vanilla-updated.wim','cleanup':'vanilla-updated.wim','prune':'vanilla-updated.wim','deploy':'pruned.wim','reference':'vanilla-candidate.wim'}.get(a.stage)
+        required={'prune-prep':'vanilla-updated.wim','prune-extra':'vanilla-updated.wim','cleanup':'vanilla-updated.wim','prune':'vanilla-updated.wim','deploy':'pruned.wim','deploy-next':'pruned-next.wim','deploy-final':'pruned-final.wim','reference':'vanilla-candidate.wim'}.get(a.stage)
         if required and not (w/'artifacts'/required).is_file(): fail('Missing '+required)
         if a.stage in ('prune-prep','prune'):
             marker=w/'offline-source.txt'
@@ -447,7 +462,7 @@ def stage(a):
                 if not (w/'artifacts/master.json').is_file(): fail('Master promotion evidence missing')
                 raw=normalize_master_marker(marker)
                 with (LOG/'prune-preflight.log').open('a') as f: f.write(f'{now()} {tag} master marker before normalization: {raw!r}; validated WIM, master.json and SYSTEM hive\n')
-            elif origin.startswith(('prune-prep','prune-extra','cleanup')):
+            elif origin.startswith(('prune-prep','prune-extra','cleanup','finalize-offline')):
                 fail('Staged pruning tree exists; do not run legacy prune or reapply master. Review prune-prep logs.')
         if a.stage=='prune-extra':
             marker=w/'offline-source.txt'
@@ -462,6 +477,19 @@ def stage(a):
             stage_netkvm(w,c)
         if a.stage=='cleanup':
             prior=check_cleanup_ready(w,s)
+        if a.stage=='finalize-offline':
+            check_final_offline(w)
+        if a.stage=='factory-capture':
+            if min(shutil.disk_usage(w).free,shutil.disk_usage(R).free) < 10*1024**3: fail('Need 10 GiB free in both WORK and host for final WIM capture; run space and retire obsolete artifacts')
+            if not (w/'artifacts/master.json').is_file(): fail('Missing master evidence')
+            if any((w/'artifacts'/n).exists() for n in ('pruned-final.wim','pruned-final.wim.partial.wim')): fail('Final WIM or partial already exists; inspect before retry')
+        if a.stage=='deploy-final':
+            if shutil.disk_usage(R).free < 12*1024**3: fail('Need 12 GiB host free for compact deployment; run space')
+            if not any(j.get('stage')=='factory-capture' and j.get('status')=='success' for j in s.get('jobs',[])): fail('Successful factory capture required')
+        if a.stage=='deploy-next':
+            if (w/'offline-source.txt').read_text().strip()!='finalize-offline-complete': fail('Next WIM not marked complete')
+        if a.stage in ('deploy','deploy-next','deploy-final','reference'):
+            run(['qemu-img','create','-f','raw',disk,c.get('target_size','32G')])
         # job IDs and stage tokens are generated, not shell input.
         latest=selected.get(('os',c['target_kb'].lower()),'')
         prereq=selected.get(('prereq',c.get('prereq_target_kb','').lower()),'')
@@ -569,15 +597,18 @@ def instance_mount(disk,readonly):
 
 def prepare_instance(a):
     name=instance_name(a.name); key=public_key_file(cfg(),a.key); check_no_mount()
-    src=R/'target.raw'; d=R/'instances'; d.mkdir(exist_ok=True); clone=d/(name+'.raw'); private=d/(name+'.login.txt'); meta=d/(name+'.provision.json')
-    if not src.is_file(): fail('Known-good target.raw missing')
+    src=R/({'baseline':'target.raw','next':'target-next.raw','final':'target-final.raw'}[getattr(a,'source','baseline')]); d=R/'instances'; d.mkdir(exist_ok=True); clone=d/(name+'.raw'); private=d/(name+'.login.txt'); meta=d/(name+'.provision.json')
+    if not src.is_file(): fail(f'Source disk missing: {src}')
+    if src.name in ('target-next.raw','target-final.raw'):
+        jobs=[j for j in state().get('jobs',[]) if j.get('stage')==('deploy-final' if src.name=='target-final.raw' else 'deploy-next')]
+        if not jobs or jobs[-1].get('status')!='success': fail('Collect successful deploy-next job before preparing an instance.')
     if any(x.exists() for x in (clone,private,meta)): fail('Instance already exists; choose a new name. No overwrite.')
     password='Aa9-'+secrets.token_urlsafe(30)
     xml=unattend(password); ET.fromstring(xml)
     with os.fdopen(os.open(private,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as f:
         f.write('Username: dev\nTemporary local password: '+password+'\n')
-    atomic(meta,{'name':name,'source':'target.raw','state':'cloning','created':now()})
-    run(['cp','-c',src,clone]); atomic(meta,{'name':name,'source':'target.raw','state':'cloned','created':now()})
+    atomic(meta,{'name':name,'source':src.name,'state':'cloning','created':now()})
+    run(['cp','-c',src,clone]); atomic(meta,{'name':name,'source':src.name,'state':'cloned','created':now()})
     with instance_mount(clone,False) as m:
         win=m/'Windows'; panther=win/'Panther'; answer=panther/'unattend.xml'; payload=win/'Setup'/'Scripts'/'WinArmRuntime'
         # Refuse ambiguous competing answer files. No registry edits on macOS.
@@ -585,15 +616,55 @@ def prepare_instance(a):
             if f.exists(): fail(f'Existing answer file: {f}; inspect clone before proceeding')
         if payload.exists(): fail('Existing runtime provisioning directory')
         payload.mkdir(parents=True); panther.mkdir(exist_ok=True)
-        for n in ('specialize.cmd','specialize.ps1','finish.ps1'):
+        for n in ('specialize.cmd','specialize.ps1','finish.ps1','accept.ps1'):
             (payload/n).write_bytes((ROOT/'guest'/n).read_text().replace('\n','\r\n').encode('ascii'))
+        for n in ('test.ps1','arm64.exe','x86.exe','x64.exe'):
+            copy_verified(ROOT/'guest'/'compat'/n,payload/'compat'/n)
         (payload/'authorized.pub').write_bytes((key+'\r\n').encode('utf-8'))
         # Write answer last, after all scripts exist.
         answer.write_bytes(xml.encode('utf-8'))
-    atomic(meta,{'name':name,'source':'target.raw','state':'prepared','created':now()})
+    atomic(meta,{'name':name,'source':src.name,'state':'prepared','created':now()})
     print('Prepared instance:',clone)
     print('Local console fallback credentials (do not share):',private)
     print(f'Boot: python3 builder.py boot-target --network --name {name}')
+
+def prepare_factory(a):
+    check_no_mount()
+    source=R/'target-next.raw'; disk=R/'factory.raw'; installer=path(a.webview2)
+    if not source.is_file() or disk.exists(): fail('Require target-next.raw and no existing factory.raw')
+    if not any(j.get('stage')=='deploy-next' and j.get('status')=='success' for j in state().get('jobs',[])): fail('Successful deploy-next required')
+    if not installer.is_file() or installer.stat().st_size < 40*1024**2: fail('Supply full ARM64 Evergreen standalone installer, not bootstrapper')
+    if shutil.disk_usage(R).free < 12*1024**3: fail('Need at least 12 GiB host free for audit servicing; inspect space first')
+    sha=digest(installer)
+    run(['cp','-c',source,disk])
+    with instance_mount(disk,False) as m:
+        if (m/'Users/dev').exists() or any((m/'ProgramData/ssh').glob('ssh_host_*_key')) or (m/'ProgramData/ssh/administrators_authorized_keys').exists() or (m/'Windows/Panther/unattend.xml').exists(): fail('Expected never-booted disk with no credentials or answer file')
+        d=m/'factory'; d.mkdir()
+        for n in ('factory.ps1','finish.ps1','factory.cmd'):
+            copy_verified(ROOT/'guest'/n,d/n)
+        if copy_verified(installer,d/'webview2.exe')!=sha: fail('Installer hash changed')
+        (d/'installer.sha256').write_text(sha+'\n')
+        (d/'WINARM-FACTORY.ID').write_bytes(b'WINARM-FACTORY-V1\r\n')
+    atomic(R/'factory-input.json',{'sha256':sha,'bytes':installer.stat().st_size,'source':'target-next.raw','created':now()})
+    print('Factory clone prepared. Installer SHA256:',sha)
+
+def boot_factory(_):
+    disk=R/'factory.raw'
+    if not disk.is_file() or not (R/'factory-input.json').is_file(): fail('Run prepare-factory first')
+    vm(cfg(),'factory-'+uuid.uuid4().hex[:6],with_work=False,disk=disk,boot_pe=False,net=False)
+
+def space(_):
+    check_no_mount()
+    def show(f):
+        if f.is_file():
+            st=f.stat(); print(f'{st.st_size/2**30:8.2f} GiB logical {st.st_blocks*512/2**30:8.2f} GiB allocated  {f}')
+    print(f'Host free: {shutil.disk_usage(R).free/2**30:.2f} GiB')
+    for f in sorted(R.glob('*.raw')): show(f)
+    for f in sorted((R/'instances').glob('*.raw')): show(f)
+    with workspace() as w:
+        print(f'WORK NTFS free: {shutil.disk_usage(w).free/2**30:.2f} GiB')
+        for f in sorted((w/'artifacts').glob('*.wim')): show(f)
+    print('APFS clone allocations overlap; totals are not additive. No files deleted.')
 
 def instance_report(a):
     name=instance_name(a.name); disk=R/'instances'/(name+'.raw'); dest=R/('instance-'+name+'-report.zip')
@@ -603,12 +674,15 @@ def instance_report(a):
         if not src.is_dir(): fail('Provisioning log directory missing; inspect Setup logs locally (may contain credentials).')
         with zipfile.ZipFile(dest,'w',zipfile.ZIP_DEFLATED) as z:
             for f in src.iterdir():
-                if f.is_file() and f.name in ('specialize.log','specialize-status.txt','finish.log','runtime.json'):
+                if f.is_file() and f.name in ('specialize.log','specialize-status.txt','finish.log','runtime.json','compat.json','accept.json','accept.log'):
                     z.write(f,f.name)
     print('Review for sensitive content before sharing:',dest)
 
 def boot_target(a):
     c=cfg()
+    if getattr(a,'isolated',False):
+        if not a.network: fail('--isolated requires --network for SSH forwarding')
+        c['isolated']=True
     if getattr(a,'ram_mb',None) is not None:
         if not 512 <= a.ram_mb <= 65536: fail('Invalid RAM size')
         c['ram_mb']=a.ram_mb
@@ -616,7 +690,7 @@ def boot_target(a):
         if not 1024 <= a.port <= 65535: fail('Invalid SSH forwarded port')
         c['ssh_port']=a.port
     disk=R/('reference.raw' if a.reference else 'target.raw')
-    if not disk.exists(): fail('Disk missing')
+    if a.reference and not disk.exists(): fail('Disk missing')
     if not a.reference:
         name=a.name or ('test-'+uuid.uuid4().hex[:8])
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',name): fail('Invalid instance name')
@@ -628,6 +702,7 @@ def boot_target(a):
             print('Rebooting existing instance:',clone)
         else:
             # APFS clone; no fallback to an intentional full copy from this runner.
+            if not disk.is_file(): fail('Source disk missing; prepare an instance from --source next or final')
             run(['cp','-c',disk,clone]); print('Created instance:',clone)
         disk=clone
     vm(c,'boot-'+disk.stem+'-'+uuid.uuid4().hex[:6],with_work=False,disk=disk,boot_pe=False,net=a.network)
@@ -648,9 +723,12 @@ def main():
     p1=sub.add_parser('run'); p1.add_argument('stage',choices=STAGES); p1.add_argument('--base',default='original.wim',choices=['original.wim','vanilla-updated.wim']); p1.add_argument('--approve',action='store_true'); p1.add_argument('--resume-from-ssh',action='store_true',help='reuse existing offline tree after the verified v0.1.4 SSH failure only'); p1.set_defaults(fn=stage)
     p1=sub.add_parser('collect'); p1.add_argument('--job'); p1.set_defaults(fn=collect)
     p1=sub.add_parser('promote'); p1.add_argument('--approve',action='store_true'); p1.add_argument('--evidence',required=True); p1.set_defaults(fn=promote)
-    p1=sub.add_parser('prepare-instance'); p1.add_argument('--name',required=True); p1.add_argument('--key'); p1.set_defaults(fn=prepare_instance)
+    p1=sub.add_parser('prepare-instance'); p1.add_argument('--name',required=True); p1.add_argument('--key'); p1.add_argument('--source',choices=['baseline','next','final'],default='baseline'); p1.set_defaults(fn=prepare_instance)
+    p1=sub.add_parser('prepare-factory'); p1.add_argument('--webview2',required=True); p1.set_defaults(fn=prepare_factory)
+    sub.add_parser('boot-factory').set_defaults(fn=boot_factory)
+    sub.add_parser('space').set_defaults(fn=space)
     p1=sub.add_parser('instance-report'); p1.add_argument('--name',required=True); p1.set_defaults(fn=instance_report)
-    p1=sub.add_parser('boot-target'); p1.add_argument('--reference',action='store_true'); p1.add_argument('--network',action='store_true'); p1.add_argument('--name'); p1.add_argument('--port',type=int); p1.add_argument('--ram-mb',type=int); p1.set_defaults(fn=boot_target)
+    p1=sub.add_parser('boot-target'); p1.add_argument('--reference',action='store_true'); p1.add_argument('--network',action='store_true'); p1.add_argument('--name'); p1.add_argument('--port',type=int); p1.add_argument('--ram-mb',type=int); p1.add_argument('--isolated',action='store_true',help='block guest outbound network while retaining loopback SSH forwarding'); p1.set_defaults(fn=boot_target)
     p1=sub.add_parser('backup'); p1.add_argument('directory'); p1.set_defaults(fn=backup)
     p1=sub.add_parser('plan'); p1.add_argument('--job'); p1.set_defaults(fn=plan)
     p1=sub.add_parser('recover'); p1.add_argument('--confirm',action='store_true'); p1.set_defaults(fn=recover)
