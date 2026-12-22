@@ -47,7 +47,6 @@ jobs:
 
       - name: Compress
         run: |
-          Remove-Item *.iso
           7z a -mx=5 -v1900m winarm.7z winarm.vhdx
           Get-Item winarm.* | Format-Table Name, Length
 
