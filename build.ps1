@@ -52,11 +52,14 @@ foreach ($package in 'BioEnrollment-UX', 'Printer-Drivers', 'Printing-PremiumToo
 dism /English /Image:$mount /Remove-EdgeBrowser # WebView2 stays.
 Remove-Item $mount\Windows\System32\Recovery\Winre.wim -Force
 Repair-WindowsImage -Path $mount -StartComponentCleanup -ResetBase | Out-Null
-# ResetBase leaves the versions the updates replaced (about 1 GB) as staged packages.
-# Some always fail: children go with their parents, and Windows marks a few as permanent.
-Get-WindowsPackage -Path $mount | Where-Object PackageState -eq 'Staged' | ForEach-Object {
-    try { Remove-WindowsPackage -Path $mount -PackageName $_.PackageName | Out-Null; $_.PackageName } catch { }
-}
+# ResetBase leaves the cumulative update that the new one replaced (about 1 GB) as a staged package.
+# Leave other staged packages alone: removing an optional component's old version uninstalls the component.
+$installed = (Get-WindowsPackage -Path $mount | Where-Object PackageState -eq 'Installed').PackageName
+Get-WindowsPackage -Path $mount | Where-Object { $_.PackageState -eq 'Staged' -and $_.PackageName -like 'Package_for_RollupFix~*' } |
+    ForEach-Object { $_.PackageName; Remove-WindowsPackage -Path $mount -PackageName $_.PackageName | Out-Null }
+$kept = (Get-WindowsPackage -Path $mount | Where-Object PackageState -eq 'Installed').PackageName
+$lost = $installed | Where-Object { $_ -notin $kept }
+if ($lost) { throw "Cleanup uninstalled: $lost" }
 $health = (Repair-WindowsImage -Path $mount -ScanHealth).ImageHealthState
 if ($health -ne 'Healthy') { throw "Component store is $health" }
 Repair-WindowsImage -Path $mount -StartComponentCleanup -ResetBase | Out-Null # The scan leaves temporary files.
