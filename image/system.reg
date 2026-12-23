@@ -18,10 +18,7 @@ Windows Registry Editor Version 5.00
 [HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Control\Session Manager\Power]
 "HiberbootEnabled"=dword:00000000
 
-; Disabled services. Updates arrive as new images, so Windows Update stays off.
-[HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\wuauserv]
-"Start"=dword:00000004
-
+; Disabled services. Updates arrive as new images. Windows setup re-enables wuauserv itself, so only its schedulers are listed.
 [HKEY_LOCAL_MACHINE\IMAGE\ControlSet001\Services\UsoSvc]
 "Start"=dword:00000004
 

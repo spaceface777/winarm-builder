@@ -4,10 +4,10 @@ Builds a patched, slimmed Windows 11 IoT Enterprise LTSC 2024 ARM64 disk image f
 
 [`build.ps1`](build.ps1) installs the latest cumulative and .NET updates into the ISO's `install.wim`, removes Edge (WebView2 stays) and other unused components, and adds the virtio network driver. Only then does it write the finished image to a blank VHDX, with wimlib's LZX compression, and make it bootable. The files in [`image/`](image) go into the image:
 
-- `system.reg`: no page file or hibernation, and a few services disabled, including Windows Update
+- `system.reg`: no page file or hibernation, and a few services disabled, including the ones that schedule Windows Update
 - `unattend.xml`: skips setup and creates the administrator account `dev`
 - `sshd_config`: SSH with keys only
-- `SetupComplete.cmd`: on first boot, installs OpenSSH and turns off automatic updates
+- `SetupComplete.cmd`: on first boot, installs OpenSSH and turns off automatic updates (Windows may still install a small setup update during that boot)
 
 ## Images
 

@@ -8,8 +8,6 @@
       <OOBE><HideEULAPage>true</HideEULAPage><HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><ProtectYourPC>3</ProtectYourPC></OOBE>
       <!-- Blank password: Windows only accepts it at the console. SSH needs a key. -->
       <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>dev</Name><Group>Administrators</Group><Password><Value></Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>
-      <!-- Windows setup turns the update service back on. -->
-      <FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd /c "sc config wuauserv start= disabled &amp; net stop wuauserv"</CommandLine></SynchronousCommand></FirstLogonCommands>
     </component>
   </settings>
 </unattend>

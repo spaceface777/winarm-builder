@@ -51,6 +51,11 @@ foreach ($package in 'BioEnrollment-UX', 'Printer-Drivers', 'Printing-PremiumToo
 }
 dism /English /Image:$mount /Remove-EdgeBrowser # WebView2 stays.
 Remove-Item $mount\Windows\System32\Recovery\Winre.wim -Force
+# The updates leave the versions they replaced staged, and ResetBase alone keeps those.
+Get-WindowsPackage -Path $mount | Where-Object PackageState -eq 'Staged' | ForEach-Object {
+    $_.PackageName
+    try { Remove-WindowsPackage -Path $mount -PackageName $_.PackageName | Out-Null } catch { Write-Warning $_ }
+}
 Repair-WindowsImage -Path $mount -StartComponentCleanup -ResetBase | Out-Null
 $health = (Repair-WindowsImage -Path $mount -ScanHealth).ImageHealthState
 if ($health -ne 'Healthy') { throw "Component store is $health" }
